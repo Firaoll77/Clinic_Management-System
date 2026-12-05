@@ -53,3 +53,6 @@ docker-compose.override.yml
 .temp/
 tmp/
 powershell.cmd
+.agent
+.agents
+.gemini
