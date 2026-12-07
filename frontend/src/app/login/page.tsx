@@ -178,18 +178,6 @@ function LoginContent() {
           sizes="(min-width: 1280px) 58vw, 50vw"
           className="object-cover object-center"
         />
-        <div
-          aria-hidden="true"
-          className="absolute inset-0 bg-gradient-to-t from-slate-950/70 via-slate-950/15 to-transparent"
-        />
-        <div className="absolute inset-x-0 bottom-0 p-10 xl:p-12 text-white">
-          <p className="text-xl xl:text-2xl font-medium tracking-tight max-w-md leading-snug">
-            Outpatient clinical operations, from walk-in triage to discharge.
-          </p>
-          <p className="text-xs text-slate-200/90 mt-2 max-w-md leading-relaxed">
-            Authorized clinic personnel only. Patient records accessed in this portal are logged under your Staff ID.
-          </p>
-        </div>
       </aside>
 
       {/* Right Focused Sign-In Column */}

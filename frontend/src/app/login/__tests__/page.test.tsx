@@ -45,7 +45,8 @@ describe('Staff Login Portal', () => {
     expect(screen.getByLabelText(/^password$/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/remember my staff id on this workstation/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /^sign in$/i })).toBeInTheDocument();
-    expect(screen.getByText(/authorized clinic personnel only/i)).toBeInTheDocument();
+    expect(screen.getByAltText(/sunlit outpatient clinic reception counter and consultation corridor/i)).toBeInTheDocument();
+    expect(screen.getByText(/sign out on shared workstations/i)).toBeInTheDocument();
   });
 
   it('shows inline validation errors on empty submit', () => {
