@@ -26,19 +26,28 @@ export class PatientService {
     phone: string;
     nationalId: string;
   }): Promise<boolean> {
+    const identifiers: any[] = [
+      {
+        AND: [
+          { firstName: patientData.firstName },
+          { lastName: patientData.lastName },
+          { dob: patientData.dob }
+        ]
+      },
+    ];
+
+    // Only match on identifiers that actually contain a value.
+    // An empty phone/nationalId must never match every other empty record.
+    if (patientData.phone && patientData.phone.trim()) {
+      identifiers.push({ phone: patientData.phone.trim() });
+    }
+    if (patientData.nationalId && patientData.nationalId.trim()) {
+      identifiers.push({ nationalId: patientData.nationalId.trim() });
+    }
+
     const duplicates = await prisma.patient.findMany({
       where: {
-        OR: [
-          {
-            AND: [
-              { firstName: patientData.firstName },
-              { lastName: patientData.lastName },
-              { dob: patientData.dob }
-            ]
-          },
-          { phone: patientData.phone },
-          { nationalId: patientData.nationalId }
-        ]
+        OR: identifiers
       }
     });
 
@@ -95,7 +104,7 @@ export class PatientService {
           gender: patientData.gender,
           phone: patientData.phone,
           email: patientData.email,
-          nationalId: patientData.nationalId || '',
+          nationalId: (patientData.nationalId || '').trim(),
           address: patientData.address,
           bloodGroup: patientData.bloodGroup,
           emergencyContact: patientData.emergencyContact,
@@ -258,7 +267,13 @@ export class PatientService {
       const patient = await prisma.patient.update({
         where: { mrn },
         data: {
-          ...updateData,
+          ...(updateData.firstName !== undefined && { firstName: updateData.firstName }),
+          ...(updateData.lastName !== undefined && { lastName: updateData.lastName }),
+          ...(updateData.phone !== undefined && { phone: updateData.phone }),
+          ...(updateData.email !== undefined && { email: updateData.email }),
+          ...(updateData.address !== undefined && { address: updateData.address }),
+          ...(updateData.bloodGroup !== undefined && { bloodGroup: updateData.bloodGroup }),
+          ...(updateData.emergencyContact !== undefined && { emergencyContact: updateData.emergencyContact }),
           lastActivityAt: new Date()
         }
       });

@@ -50,8 +50,9 @@ router.post('/register', authenticate, async (req: Request, res: Response) => {
     const validatedData: RegisterPatientInput = registerPatientSchema.parse(req.body);
 
     // Check for existing patient with same national ID
+    const nationalId = validatedData.nationalId.trim();
     const existingPatient = await prisma.patient.findUnique({
-      where: { nationalId: validatedData.nationalId }
+      where: { nationalId }
     });
 
     if (existingPatient) {
@@ -68,7 +69,7 @@ router.post('/register', authenticate, async (req: Request, res: Response) => {
       gender: validatedData.gender,
       phone: validatedData.phone,
       email: validatedData.email,
-      nationalId: validatedData.nationalId || '',
+      nationalId,
       address: validatedData.address,
       bloodGroup: validatedData.bloodGroup,
       emergencyContact: validatedData.emergencyContact,
@@ -756,7 +757,19 @@ router.patch('/mrn/:mrn', authenticate, async (req: Request, res: Response) => {
     const { mrn } = req.params;
     const mrnValue = Array.isArray(mrn) ? mrn[0] : mrn;
 
-    const updateData = req.body;
+    // Same validation and field-level permissions as PATCH /patients/:id.
+    // Never spread a raw request body into a patient record.
+    const updateData: UpdatePatientInput = updatePatientSchema.parse(req.body);
+    const changedFields = Object.keys(updateData);
+    const validation = validatePatientEdit(req.user!.role as any, changedFields);
+
+    if (!validation.valid) {
+      return res.status(403).json({
+        error: 'Forbidden',
+        message: 'You do not have permission to edit these fields',
+        invalidFields: validation.invalidFields,
+      });
+    }
 
     // Use PatientService to update patient
     const patient = await PatientService.updatePatient(mrnValue, updateData);
@@ -782,6 +795,13 @@ router.patch('/mrn/:mrn', authenticate, async (req: Request, res: Response) => {
       patient: filteredPatient,
     });
   } catch (error) {
+    if (error instanceof Error && error.name === 'ZodError') {
+      return res.status(400).json({
+        error: 'Validation error',
+        message: error.message,
+      });
+    }
+
     console.error('Update patient error:', error);
     res.status(500).json({
       error: 'Failed to update patient',
