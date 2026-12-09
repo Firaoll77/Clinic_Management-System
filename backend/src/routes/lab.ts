@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { authenticate, authorize } from '../middleware/auth';
 import { LabService } from '../lib/labService';
+import { FeeService } from '../lib/feeService';
 
 const router = Router();
 
@@ -128,7 +129,7 @@ router.post('/orders', authenticate, async (req: Request, res: Response) => {
       });
     }
 
-    const { encounterId, patientId, doctorId, priority, notes, testIds } = req.body;
+    const { encounterId, patientId, doctorId, priority, notes, testIds, labTestId, testType } = req.body;
     const resolvedDoctorId = doctorId || req.user?.userId;
 
     if (!encounterId || !patientId || !resolvedDoctorId) {
@@ -138,26 +139,57 @@ router.post('/orders', authenticate, async (req: Request, res: Response) => {
       });
     }
 
+    // Resolve which catalogue tests were ordered. New clients send testIds;
+    // older clients send a single labTestId or a free-text testType.
+    let resolvedTestIds: string[] = Array.isArray(testIds) ? testIds.filter(Boolean) : [];
+    if (resolvedTestIds.length === 0 && labTestId) {
+      resolvedTestIds = [labTestId];
+    }
+    if (resolvedTestIds.length === 0 && testType) {
+      const matched = await prisma.labTest.findFirst({
+        where: {
+          isActive: true,
+          OR: [
+            { name: { equals: String(testType).trim(), mode: 'insensitive' } },
+            { code: { equals: String(testType).trim(), mode: 'insensitive' } },
+          ],
+        },
+      });
+      if (matched) {
+        resolvedTestIds = [matched.id];
+      }
+    }
+
     const labOrder = await LabService.createLabOrder({
       encounterId,
       patientId,
       doctorId: resolvedDoctorId,
       priority: priority || 'ROUTINE',
-      notes
+      notes,
+      testIds: resolvedTestIds,
+      // Fees are logged below so this route remains the single billing owner.
+      skipBilling: true,
     });
 
-    // Auto-add lab fees to encounter
-    if (testIds && Array.isArray(testIds)) {
-      for (const testId of testIds) {
+    // Auto-add lab fees to encounter, once per ordered test.
+    if (resolvedTestIds.length > 0) {
+      for (const testId of resolvedTestIds) {
         const labTest = await prisma.labTest.findUnique({
           where: { id: testId }
         });
-        if (labTest) {
+        if (!labTest) continue;
+
+        const description = `Lab Test: ${labTest.name}`;
+        const existingFee = await prisma.encounterFee.findFirst({
+          where: { encounterId, feeType: 'LAB_TEST', description },
+        });
+
+        if (!existingFee) {
           await prisma.encounterFee.create({
             data: {
               encounterId,
               feeType: 'LAB_TEST',
-              description: `Lab Test: ${labTest.name}`,
+              description,
               amount: labTest.price,
               loggedBy: req.user!.userId
             }
@@ -165,17 +197,27 @@ router.post('/orders', authenticate, async (req: Request, res: Response) => {
         }
       }
     } else {
-      // Default lab fee if no specific tests
-      await prisma.encounterFee.create({
-        data: {
-          encounterId,
-          feeType: 'LAB_TEST',
-          description: 'Laboratory Services',
-          amount: 500, // Default lab fee
-          loggedBy: req.user!.userId
-        }
+      // Default lab fee if no specific test could be resolved.
+      const description = 'Laboratory Services';
+      const existingFee = await prisma.encounterFee.findFirst({
+        where: { encounterId, feeType: 'LAB_TEST', description },
       });
+
+      if (!existingFee) {
+        await prisma.encounterFee.create({
+          data: {
+            encounterId,
+            feeType: 'LAB_TEST',
+            description,
+            amount: 500, // Default lab fee
+            loggedBy: req.user!.userId
+          }
+        });
+      }
     }
+
+    // Keep the reception dashboard total in sync with the fees just logged.
+    await FeeService.syncPatientExpectedTotal(encounterId);
 
     // Update encounter status to LAB_PENDING
     await prisma.encounter.update({
@@ -236,20 +278,46 @@ router.post('/results', authenticate, async (req: Request, res: Response) => {
       targetLabTestId = defaultTest.id;
     }
 
-    const labResult = await prisma.labResult.create({
-      data: {
+    // Fill the pending result created with the order instead of adding a
+    // duplicate row for the same test.
+    const pendingResult = await prisma.labResult.findFirst({
+      where: {
         labOrderId,
-        labTestId: targetLabTestId,
-        value: String(value),
-        unit: unit || null,
-        referenceRange: referenceRange || null,
-        flag: flag || 'N',
-        enteredBy: req.user!.userId
+        ...(labTestId ? { labTestId: targetLabTestId } : {}),
+        value: '',
       },
-      include: {
-        labTest: true
-      }
+      orderBy: { enteredAt: 'asc' },
     });
+
+    const labResult = pendingResult
+      ? await prisma.labResult.update({
+          where: { id: pendingResult.id },
+          data: {
+            value: String(value),
+            unit: unit || null,
+            referenceRange: referenceRange || null,
+            flag: flag || 'N',
+            enteredBy: req.user!.userId,
+            enteredAt: new Date(),
+          },
+          include: {
+            labTest: true
+          }
+        })
+      : await prisma.labResult.create({
+          data: {
+            labOrderId,
+            labTestId: targetLabTestId,
+            value: String(value),
+            unit: unit || null,
+            referenceRange: referenceRange || null,
+            flag: flag || 'N',
+            enteredBy: req.user!.userId
+          },
+          include: {
+            labTest: true
+          }
+        });
 
     // Mark lab order as COMPLETED
     const labOrder = await prisma.labOrder.update({
@@ -348,20 +416,46 @@ router.post('/orders/:id/results', authenticate, async (req: Request, res: Respo
       targetLabTestId = defaultTest.id;
     }
 
-    const labResult = await prisma.labResult.create({
-      data: {
+    // Fill the pending result created with the order instead of adding a
+    // duplicate row for the same test.
+    const pendingResult = await prisma.labResult.findFirst({
+      where: {
         labOrderId,
-        labTestId: targetLabTestId,
-        value: String(resultValue),
-        unit: unit || null,
-        referenceRange: referenceRange || null,
-        flag: flag || (isAbnormal ? 'H' : 'N'),
-        enteredBy: req.user!.userId
+        ...(labTestId ? { labTestId: targetLabTestId } : {}),
+        value: '',
       },
-      include: {
-        labTest: true
-      }
+      orderBy: { enteredAt: 'asc' },
     });
+
+    const labResult = pendingResult
+      ? await prisma.labResult.update({
+          where: { id: pendingResult.id },
+          data: {
+            value: String(resultValue),
+            unit: unit || null,
+            referenceRange: referenceRange || null,
+            flag: flag || (isAbnormal ? 'H' : 'N'),
+            enteredBy: req.user!.userId,
+            enteredAt: new Date(),
+          },
+          include: {
+            labTest: true
+          }
+        })
+      : await prisma.labResult.create({
+          data: {
+            labOrderId,
+            labTestId: targetLabTestId,
+            value: String(resultValue),
+            unit: unit || null,
+            referenceRange: referenceRange || null,
+            flag: flag || (isAbnormal ? 'H' : 'N'),
+            enteredBy: req.user!.userId
+          },
+          include: {
+            labTest: true
+          }
+        });
 
     // Mark lab order as COMPLETED
     const labOrder = await prisma.labOrder.update({

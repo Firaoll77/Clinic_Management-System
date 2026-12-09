@@ -70,6 +70,8 @@ export class LabService {
     priority: string;
     notes?: string;
     testIds?: string[];
+    /** Keep fee logging in the route so the same test is not billed twice. */
+    skipBilling?: boolean;
   }) {
     try {
       const labOrder = await prisma.labOrder.create({
@@ -80,21 +82,26 @@ export class LabService {
         }
       });
 
-      // If test IDs are provided, create lab results immediately for billing
+      // If test IDs are provided, create one pending result per ordered test.
+      // An empty value (not the text "PENDING") means "not resulted yet".
       if (orderData.testIds && orderData.testIds.length > 0) {
-        for (const testId of orderData.testIds) {
+        const uniqueTestIds = Array.from(new Set(orderData.testIds));
+
+        for (const testId of uniqueTestIds) {
           await prisma.labResult.create({
             data: {
               labOrderId: labOrder.id,
               labTestId: testId,
-              value: 'PENDING',
+              value: '',
               enteredBy: orderData.doctorId
             }
           });
         }
 
-        // Trigger automatic billing for lab order
-        await BillingAutomationService.processLabOrderBilling(labOrder.id, orderData.encounterId);
+        // Trigger automatic billing for lab order unless the caller owns it.
+        if (!orderData.skipBilling) {
+          await BillingAutomationService.processLabOrderBilling(labOrder.id, orderData.encounterId);
+        }
       }
 
       // Get patient for notification

@@ -284,6 +284,24 @@ router.post('/patients/encounter', authenticate, async (req: Request, res: Respo
       });
     }
 
+    // One patient can only have one open visit at a time.
+    // This prevents double check-in and duplicate registration fees.
+    const activeEncounter = await prisma.encounter.findFirst({
+      where: {
+        patientId,
+        visitStatus: { not: 'COMPLETED' },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (activeEncounter) {
+      return res.status(409).json({
+        error: 'Patient already has an active encounter',
+        message: 'This patient is already checked in. Complete the current visit first.',
+        encounter: activeEncounter,
+      });
+    }
+
     const encounter = await prisma.encounter.create({
       data: {
         patientId,
@@ -311,7 +329,7 @@ router.post('/patients/encounter', authenticate, async (req: Request, res: Respo
 
     // Log initial registration fee
     try {
-      await FeeService.logEncounterFee(
+      await FeeService.logEncounterFeeOnce(
         encounter.id,
         FeeType.REGISTRATION,
         userId || 'system'
@@ -370,15 +388,25 @@ router.patch('/patients/encounter/assign-doctor', authenticate, async (req: Requ
       },
     });
 
-    // Create doctor assignment
-    await prisma.doctorAssignment.create({
-      data: {
+    // Idempotent: reassigning the same doctor must not duplicate the card.
+    const existingAssignment = await prisma.doctorAssignment.findFirst({
+      where: {
         encounterId: encounter.id,
         doctorId: resolvedDoctorId,
-        assignedBy: userId || '',
-        status: 'PENDING',
+        status: { in: ['PENDING', 'ACCEPTED'] },
       },
     });
+
+    if (!existingAssignment) {
+      await prisma.doctorAssignment.create({
+        data: {
+          encounterId: encounter.id,
+          doctorId: resolvedDoctorId,
+          assignedBy: userId || '',
+          status: 'PENDING',
+        },
+      });
+    }
 
     // Log activity
     await prisma.activityLog.create({
@@ -492,7 +520,7 @@ router.get('/encounters/:id', authenticate, async (req: Request, res: Response) 
 router.post('/encounters/:id/send-to-doctor', authenticate, authorize('DOCTOR'), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const userId = (req as any).user.id;
+    const userId = req.user!.userId;
 
     const encounter = await prisma.encounter.update({
       where: { id: Array.isArray(id) ? id[0] : id },
@@ -533,13 +561,13 @@ router.post('/encounters/:id/complete-consultation', authenticate, authorize('DO
   try {
     const { id } = req.params;
     const { medications, instructions } = req.body;
-    const userId = req.user?.userId || (req as any)?.user?.id || '';
+    const userId = req.user!.userId;
 
     const encounterId = Array.isArray(id) ? id[0] : id;
 
     // Log doctor consultation fee
     try {
-      await FeeService.logEncounterFee(
+      await FeeService.logEncounterFeeOnce(
         encounterId,
         FeeType.DOCTOR_CONSULTATION,
         userId || 'system'
@@ -566,7 +594,7 @@ router.post('/encounters/:id/complete-consultation', authenticate, authorize('DO
 
       // Add prescription fee to encounter fees
       try {
-        await FeeService.logEncounterFee(
+        await FeeService.logEncounterFeeOnce(
           encounterId,
           'PRESCRIPTION',
           userId || 'system'
@@ -654,10 +682,13 @@ router.post('/patients/:patientId/encounters', authenticate, async (req: Request
     }
 
     // Check if there's an active encounter in progress for this patient
+    // Treat every non-completed visit as active. Limiting this to only three
+    // statuses created a second encounter when the doctor saved notes during
+    // lab review or after labs were ordered.
     const activeEncounter = await prisma.encounter.findFirst({
       where: {
         patientId: actualPatientId,
-        visitStatus: { in: ['WAITING_FOR_DOCTOR', 'DOCTOR_CONSULT', 'TRIAGE'] },
+        visitStatus: { not: 'COMPLETED' },
       },
       orderBy: { createdAt: 'desc' },
     });

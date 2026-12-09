@@ -161,10 +161,19 @@ interface PrescriptionForm {
 }
 
 interface LabOrderForm {
+  testId: string;
   testType: string;
   priority: 'routine' | 'urgent' | 'stat';
   notes: string;
   labTechId: string;
+}
+
+interface LabTestOption {
+  id: string;
+  code: string;
+  name: string;
+  price: number | string;
+  department?: string;
 }
 
 interface User {
@@ -257,6 +266,7 @@ export default function DoctorDashboardPage() {
   const [currentEncounterId, setCurrentEncounterId] = useState<string | null>(null);
 
   const [labOrderForm, setLabOrderForm] = useState<LabOrderForm>({
+    testId: '',
     testType: '',
     priority: 'routine' as 'routine' | 'urgent' | 'stat',
     notes: '',
@@ -264,6 +274,7 @@ export default function DoctorDashboardPage() {
   });
 
   const [availableLabTechs, setAvailableLabTechs] = useState<LabTech[]>([]);
+  const [labTests, setLabTests] = useState<LabTestOption[]>([]);
 
   const [isAvailable, setIsAvailable] = useState<boolean>(true);
   const [showPrescriptionForm, setShowPrescriptionForm] = useState(false);
@@ -318,6 +329,17 @@ export default function DoctorDashboardPage() {
     }
   };
 
+  const fetchLabTests = async () => {
+    try {
+      const response = await apiClient.get<{ labTests: LabTestOption[] }>('/medical/lab-tests');
+      if (response.data) {
+        setLabTests(response.data.labTests);
+      }
+    } catch (error) {
+      console.error('Failed to fetch lab tests:', error);
+    }
+  };
+
   const fetchDoctorPatients = async (silent = false) => {
     if (!silent) setLoading(true);
     try {
@@ -351,6 +373,7 @@ export default function DoctorDashboardPage() {
     fetchDoctorPatients();
     fetchAvailableLabTechs();
     fetchDoctorAvailability();
+    fetchLabTests();
 
     // Initialize workflow steps
     setWorkflowSteps(['intake', 'vitals', 'encounter', 'orders', 'lab-results', 'prescription']);
@@ -774,7 +797,10 @@ export default function DoctorDashboardPage() {
         encounterId: (selectedPatient as any).encounterId || selectedPatient.id,
         patientId: selectedPatient.patientId,
         doctorId: user?.staffProfile?.id || user?.id || '',
-        testType: labOrderForm.testType,
+        // Send the real catalogue test so the lab result is attached to the
+        // correct test. Fall back to free text only when no catalogue exists.
+        testIds: labOrderForm.testId ? [labOrderForm.testId] : undefined,
+        testType: labOrderForm.testId ? undefined : (labOrderForm.testType || undefined),
         priority: labOrderForm.priority,
         notes: labOrderForm.notes
       });
@@ -803,6 +829,7 @@ export default function DoctorDashboardPage() {
       if (nextStep) setCurrentStep(nextStep);
       
       setLabOrderForm({
+        testId: '',
         testType: '',
         priority: 'routine',
         notes: '',
@@ -1258,13 +1285,30 @@ export default function DoctorDashboardPage() {
                       <form onSubmit={handleLabOrderSubmit} className="space-y-3">
                         <div>
                           <label className="block text-xs font-medium text-gray-700 mb-1">Test Type</label>
-                          <input
-                            type="text"
-                            value={labOrderForm.testType}
-                            onChange={(e) => setLabOrderForm({...labOrderForm, testType: e.target.value})}
-                            className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
-                            required
-                          />
+                          {labTests.length > 0 ? (
+                            <select
+                              value={labOrderForm.testId}
+                              onChange={(e) => setLabOrderForm({...labOrderForm, testId: e.target.value})}
+                              className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
+                              required
+                            >
+                              <option value="">Select a lab test</option>
+                              {labTests.map((test) => (
+                                <option key={test.id} value={test.id}>
+                                  {test.name} ({test.code}) — {formatCurrency(Number(test.price))}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              type="text"
+                              value={labOrderForm.testType}
+                              onChange={(e) => setLabOrderForm({...labOrderForm, testType: e.target.value})}
+                              className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
+                              placeholder="e.g. Complete Blood Count"
+                              required
+                            />
+                          )}
                         </div>
                         <div>
                           <label className="block text-xs font-medium text-gray-700 mb-1">Priority</label>

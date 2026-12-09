@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { authenticate, authorize } from '../middleware/auth';
+import { FeeService } from '../lib/feeService';
 
 const router = Router();
 
@@ -11,7 +12,7 @@ const router = Router();
 router.post('/', authenticate, authorize('DOCTOR'), async (req: Request, res: Response) => {
   try {
     const { encounterId, medications, instructions } = req.body;
-    const userId = (req as any).user.id;
+    const userId = req.user!.userId;
 
     if (!encounterId || !medications) {
       return res.status(400).json({
@@ -48,31 +49,16 @@ router.post('/', authenticate, authorize('DOCTOR'), async (req: Request, res: Re
       }
     });
 
-    // Add prescription fee to encounter fees
-    const prescriptionFee = await prisma.feeConfiguration.findUnique({
-      where: { feeType: 'PRESCRIPTION' }
-    });
-
-    if (prescriptionFee && prescriptionFee.isActive) {
-      await prisma.encounterFee.create({
-        data: {
-          encounterId,
-          feeType: 'PRESCRIPTION',
-          description: 'Prescription fee',
-          amount: prescriptionFee.amount,
-          loggedBy: userId
-        }
-      });
-
-      // Update patient's total expected fees
-      await prisma.patient.update({
-        where: { id: encounter.patientId },
-        data: {
-          totalExpectedFees: {
-            increment: prescriptionFee.amount
-          }
-        }
-      });
+    // Log the prescription fee once per encounter, and let FeeService
+    // recalculate the patient total instead of incrementing it twice.
+    try {
+      await FeeService.logEncounterFeeOnce(
+        encounterId,
+        'PRESCRIPTION',
+        userId
+      );
+    } catch (feeError) {
+      console.warn('Could not log prescription fee:', feeError);
     }
 
     res.status(201).json({
@@ -133,7 +119,7 @@ router.post('/:encounterId/print', authenticate, authorize('RECEPTIONIST'), asyn
   try {
     const { encounterId } = req.params;
     const id = Array.isArray(encounterId) ? encounterId[0] : encounterId;
-    const userId = (req as any).user.id;
+    const userId = req.user!.userId;
 
     const prescription = await prisma.prescription.update({
       where: { encounterId: id },
