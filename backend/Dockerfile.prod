@@ -59,5 +59,7 @@ EXPOSE 4000
 ENV PORT 4000
 ENV HOSTNAME "0.0.0.0"
 
-# Run migrations before starting the application
-CMD ["sh", "-c", "npx prisma migrate deploy || npx prisma db push && node dist/index.js"]
+# Run migrations before starting the application.
+# Never fall back to `db push` in production: a failed migration must stop the
+# deploy, not be replaced by an unrecorded schema push.
+CMD ["sh", "-c", "npx prisma migrate deploy && node dist/index.js"]
