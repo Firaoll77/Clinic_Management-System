@@ -24,7 +24,7 @@ export class PatientService {
     lastName: string;
     dob: Date;
     phone: string;
-    nationalId: string;
+    nationalId?: string | null;
   }): Promise<boolean> {
     const identifiers: any[] = [
       {
@@ -64,7 +64,7 @@ export class PatientService {
     gender: string;
     phone: string;
     email?: string;
-    nationalId: string;
+    nationalId?: string | null;
     address?: string;
     bloodGroup?: string;
     emergencyContact?: string;
@@ -104,7 +104,7 @@ export class PatientService {
           gender: patientData.gender,
           phone: patientData.phone,
           email: patientData.email,
-          nationalId: (patientData.nationalId || '').trim(),
+          nationalId: patientData.nationalId?.trim() || null,
           address: patientData.address,
           bloodGroup: patientData.bloodGroup,
           emergencyContact: patientData.emergencyContact,

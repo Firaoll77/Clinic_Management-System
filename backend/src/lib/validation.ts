@@ -51,7 +51,10 @@ export const registerPatientSchema = z.object({
   gender: z.enum(['MALE', 'FEMALE']),
   phone: z.string().min(10, 'Phone number must be at least 10 characters'),
   email: z.string().email('Invalid email address').optional(),
-  nationalId: z.string().min(5, 'National ID must be at least 5 characters'),
+  // Optional: an empty string and a missing value both mean "no national ID".
+  nationalId: z
+    .union([z.string().trim().min(5, 'National ID must be at least 5 characters'), z.literal('')])
+    .optional(),
   address: z.string().optional(),
   bloodGroup: z.enum(['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-']).optional(),
   emergencyContact: z.string().optional(),

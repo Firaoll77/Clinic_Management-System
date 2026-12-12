@@ -49,16 +49,19 @@ router.post('/register', authenticate, async (req: Request, res: Response) => {
     // Validate input
     const validatedData: RegisterPatientInput = registerPatientSchema.parse(req.body);
 
-    // Check for existing patient with same national ID
-    const nationalId = validatedData.nationalId.trim();
-    const existingPatient = await prisma.patient.findUnique({
-      where: { nationalId }
-    });
+    // Normalize an optional national ID: blank means "not provided".
+    const nationalId = validatedData.nationalId?.trim() || null;
 
-    if (existingPatient) {
-      return res.status(400).json({
-        error: 'Patient with this national ID already exists'
+    if (nationalId) {
+      const existingPatient = await prisma.patient.findUnique({
+        where: { nationalId }
       });
+
+      if (existingPatient) {
+        return res.status(400).json({
+          error: 'Patient with this national ID already exists'
+        });
+      }
     }
 
     // Use PatientService for registration with improved MRN generation and duplicate detection
