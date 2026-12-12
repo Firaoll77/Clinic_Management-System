@@ -2,6 +2,8 @@ import { Router, Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { authenticate, authorize } from '../middleware/auth';
 import { EncounterService } from '../lib/encounterService';
+import { isLabOrderFinished } from '../lib/labCompletion';
+import { recalculateInvoiceTotals } from '../lib/invoiceService';
 
 const router = Router();
 
@@ -41,6 +43,14 @@ router.post('/', authenticate, async (req: Request, res: Response) => {
       encounter,
     });
   } catch (error) {
+    if ((error as any)?.statusCode === 409) {
+      return res.status(409).json({
+        error: 'Patient already has an active encounter',
+        message: 'This patient already has an open visit. Use the existing encounter.',
+        encounter: (error as any).encounter,
+      });
+    }
+
     console.error('Create encounter error:', error);
     res.status(500).json({
       error: 'Failed to create encounter',
@@ -280,13 +290,55 @@ router.patch('/:id/discharge', authenticate, async (req: Request, res: Response)
     // Get current encounter
     const encounter = await prisma.encounter.findUnique({
       where: { id: encounterId },
-      include: { patient: true }
+      include: {
+        patient: true,
+        labOrders: {
+          include: { results: { select: { value: true } } },
+        },
+        invoices: {
+          where: { status: { not: 'CANCELLED' } },
+        },
+      }
     });
 
     if (!encounter) {
       return res.status(404).json({
         error: 'Encounter not found',
         message: 'The requested encounter does not exist',
+      });
+    }
+
+    // Do not discharge a visit with unfinished lab work or money outstanding.
+    const pendingLabOrders = encounter.labOrders.filter(
+      (order) => !isLabOrderFinished(order)
+    );
+
+    if (pendingLabOrders.length > 0) {
+      return res.status(409).json({
+        error: 'Lab results are still pending',
+        message: 'Wait for all lab results before discharging this patient',
+        pendingLabOrders: pendingLabOrders.map((order) => order.id),
+      });
+    }
+
+    for (const invoice of encounter.invoices) {
+      await recalculateInvoiceTotals(invoice.id);
+    }
+
+    const unpaidInvoices = (await prisma.invoice.findMany({
+      where: {
+        encounterId,
+        status: { notIn: ['PAID', 'CANCELLED'] },
+        balance: { gt: 0 },
+      },
+      select: { id: true, invoiceNo: true, balance: true },
+    }));
+
+    if (unpaidInvoices.length > 0) {
+      return res.status(409).json({
+        error: 'Invoice has an outstanding balance',
+        message: 'Collect payment before discharging this patient',
+        unpaidInvoices,
       });
     }
 

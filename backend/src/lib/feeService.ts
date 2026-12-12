@@ -1,4 +1,5 @@
 import { prisma } from './prisma';
+import { ensureInvoiceForEncounter } from './invoiceService';
 
 // Fee type enum values (matching Prisma schema)
 export enum FeeType {
@@ -101,8 +102,23 @@ export class FeeService {
       }
     });
 
-    // Automatically sync patient totalExpectedFees so reception dashboard shows accurate total
+    // Keep the reception total in step with the fee ledger.
     await this.syncPatientExpectedTotal(encounterId);
+
+    // An invoice only exists once the visit reaches checkout. If a late fee is
+    // added while the visit is already in billing, fold it into that invoice.
+    try {
+      const encounter = await prisma.encounter.findUnique({
+        where: { id: encounterId },
+        select: { visitStatus: true },
+      });
+
+      if (encounter && ['BILLING', 'COMPLETED'].includes(encounter.visitStatus)) {
+        await ensureInvoiceForEncounter(encounterId, loggedBy);
+      }
+    } catch (invoiceErr) {
+      console.error('Failed to mirror encounter fee onto invoice:', invoiceErr);
+    }
 
     return encounterFee;
   }
