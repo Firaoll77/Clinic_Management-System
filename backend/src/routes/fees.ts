@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
-import { authenticate } from '../middleware/auth';
+import { authenticate, authorize } from '../middleware/auth';
 import { FeeService, FeeType } from '../lib/feeService';
 
 const router = Router();
@@ -13,7 +13,7 @@ router.use(authenticate);
  * Get all fee configurations
  * Roles: ADMIN, RECEPTIONIST
  */
-router.get('/configurations', authenticate, async (req: Request, res: Response) => {
+router.get('/configurations', authenticate, authorize('ADMIN', 'RECEPTIONIST'), async (req: Request, res: Response) => {
   try {
     const configurations = await FeeService.getAllFeeConfigurations();
     res.json({ configurations });
@@ -28,7 +28,7 @@ router.get('/configurations', authenticate, async (req: Request, res: Response) 
  * Create or update fee configuration
  * Roles: ADMIN
  */
-router.post('/configurations', authenticate, async (req: Request, res: Response) => {
+router.post('/configurations', authenticate, authorize('ADMIN'), async (req: Request, res: Response) => {
   try {
     const { feeType, name, amount, description } = req.body;
     const userId = req.user?.userId;
@@ -75,7 +75,7 @@ router.get('/encounter/:encounterId', authenticate, async (req: Request, res: Re
  * Log a fee for an encounter
  * Roles: ADMIN, RECEPTIONIST, NURSE, DOCTOR
  */
-router.post('/encounter/:encounterId/log', authenticate, async (req: Request, res: Response) => {
+router.post('/encounter/:encounterId/log', authenticate, authorize('ADMIN', 'RECEPTIONIST', 'NURSE', 'DOCTOR'), async (req: Request, res: Response) => {
   try {
     const { encounterId } = req.params;
     const id = Array.isArray(encounterId) ? encounterId[0] : encounterId;
@@ -86,11 +86,22 @@ router.post('/encounter/:encounterId/log', authenticate, async (req: Request, re
       return res.status(400).json({ error: 'Missing required field: feeType' });
     }
 
+    if (!Object.values(FeeType).includes(feeType)) {
+      return res.status(400).json({
+        error: 'Invalid fee type',
+        message: `feeType must be one of: ${Object.values(FeeType).join(', ')}`,
+      });
+    }
+
+    if (customAmount !== undefined && (!Number.isFinite(Number(customAmount)) || Number(customAmount) < 0)) {
+      return res.status(400).json({ error: 'customAmount must be zero or greater' });
+    }
+
     const encounterFee = await FeeService.logEncounterFee(
       id,
       feeType as string,
       userId || 'system',
-      customAmount
+      customAmount !== undefined ? Number(customAmount) : undefined
     );
 
     res.json({ encounterFee });
