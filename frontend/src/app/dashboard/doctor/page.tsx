@@ -391,10 +391,12 @@ export default function DoctorDashboardPage() {
       const response = await apiClient.post(`/assignments/doctor/assignment/${assignmentId}/respond`, {
         action: 'accept'
       });
-      if (response.data) {
-        showSuccess('Patient accepted into consultation!');
-        fetchDoctorPatients(true);
+      if (response.error) {
+        showError(response.error);
+        return;
       }
+      showSuccess('Patient accepted into consultation!');
+      fetchDoctorPatients(true);
     } catch (error) {
       console.error('Failed to accept patient:', error);
       showError('Failed to accept patient');
@@ -414,12 +416,15 @@ export default function DoctorDashboardPage() {
         instructions: prescription.instructions
       });
 
-      if (response.data) {
-        showSuccess('Prescription saved successfully!');
-        setShowPrescriptionForm(false);
-        if (selectedPatient) {
-          fetchPatientData(selectedPatient.patientId, encId);
-        }
+      if (response.error) {
+        showError(response.error);
+        return;
+      }
+
+      showSuccess('Prescription saved successfully!');
+      setShowPrescriptionForm(false);
+      if (selectedPatient) {
+        fetchPatientData(selectedPatient.patientId, encId);
       }
     } catch (error) {
       console.error('Failed to create prescription:', error);
@@ -430,10 +435,12 @@ export default function DoctorDashboardPage() {
   const handleSendToDoctor = async (encounterId: string) => {
     try {
       const response = await apiClient.post(`/medical/encounters/${encounterId}/send-to-doctor`, {});
-      if (response.data) {
-        showSuccess('Patient sent back to doctor consultation!');
-        fetchDoctorPatients(true);
+      if (response.error) {
+        showError(response.error);
+        return;
       }
+      showSuccess('Patient sent back to doctor consultation!');
+      fetchDoctorPatients(true);
     } catch (error) {
       console.error('Failed to send to doctor:', error);
       showError('Failed to send patient to doctor');
@@ -452,14 +459,17 @@ export default function DoctorDashboardPage() {
         instructions: prescription.instructions
       });
 
-      if (response.data) {
-        completeStep('prescription');
-        showSuccess('Consultation completed and patient sent to billing!');
-        setShowPrescriptionForm(false);
-        setPrescription({ medications: '', instructions: '' });
-        fetchDoctorPatients(true);
-        setSelectedPatient(null);
+      if (response.error) {
+        showError(response.error);
+        return;
       }
+
+      completeStep('prescription');
+      showSuccess('Consultation completed and patient sent to billing!');
+      setShowPrescriptionForm(false);
+      setPrescription({ medications: '', instructions: '' });
+      fetchDoctorPatients(true);
+      setSelectedPatient(null);
     } catch (error) {
       console.error('Failed to complete consultation:', error);
       showError('Failed to complete consultation');
@@ -812,14 +822,14 @@ export default function DoctorDashboardPage() {
 
       // If a lab technician was selected, assign them to the lab order
       if (labOrderForm.labTechId && response.data?.labOrder?.id) {
-        try {
-          await apiClient.post('/assignments/lab-tech/assign', {
-            labOrderId: response.data.labOrder.id,
-            labTechId: labOrderForm.labTechId
-          });
-        } catch (assignmentError) {
-          console.error('Failed to assign lab technician:', assignmentError);
-          showError('Lab order created but failed to assign lab technician');
+        const assignmentResponse = await apiClient.post('/assignments/lab-tech/assign', {
+          labOrderId: response.data.labOrder.id,
+          labTechId: labOrderForm.labTechId
+        });
+
+        if (assignmentResponse.error) {
+          console.error('Failed to assign lab technician:', assignmentResponse.error);
+          showError(`Lab order created but technician assignment failed: ${assignmentResponse.error}`);
         }
       }
 

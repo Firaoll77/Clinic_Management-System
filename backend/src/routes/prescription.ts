@@ -34,6 +34,26 @@ router.post('/', authenticate, authorize('DOCTOR'), async (req: Request, res: Re
       });
     }
 
+    if (encounter.visitStatus === 'COMPLETED') {
+      return res.status(409).json({
+        error: 'Encounter already completed',
+        message: 'A prescription cannot be added to a completed visit',
+      });
+    }
+
+    // A doctor may only prescribe on their own encounter. Encounters store
+    // either the user id or the staffProfile id depending on where they were
+    // created, so accept both forms.
+    const staff = await prisma.staffProfile.findUnique({ where: { userId } });
+    const ownedDoctorIds = [userId, staff?.id].filter(Boolean) as string[];
+
+    if (encounter.doctorId && !ownedDoctorIds.includes(encounter.doctorId)) {
+      return res.status(403).json({
+        error: 'Forbidden',
+        message: 'This encounter belongs to another doctor',
+      });
+    }
+
     // Create or update prescription
     const prescription = await prisma.prescription.upsert({
       where: { encounterId },
@@ -150,13 +170,14 @@ router.patch('/:id', authenticate, authorize('RECEPTIONIST'), async (req: Reques
   try {
     const { id } = req.params;
     const prescriptionId = Array.isArray(id) ? id[0] : id;
-    const { printedAt, printedBy } = req.body;
+    const { printedAt } = req.body;
 
     const prescription = await prisma.prescription.update({
       where: { id: prescriptionId },
       data: {
         printedAt: printedAt ? new Date(Array.isArray(printedAt) ? printedAt[0] : printedAt) : new Date(),
-        printedBy: Array.isArray(printedBy) ? printedBy[0] : printedBy
+        // Do not trust the client to name the user who printed it.
+        printedBy: req.user!.userId
       }
     });
 

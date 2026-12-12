@@ -171,8 +171,23 @@ app.get('/api/health', async (req, res) => {
   }
 });
 
+// Seeding creates default accounts, so it is only public while the database is
+// empty (first-run bootstrap). Afterwards it requires an admin token.
+const seedOnlyWhenEmptyOrAdmin: express.RequestHandler = async (req, res, next) => {
+  try {
+    const userCount = await prisma.user.count();
+    if (userCount === 0) {
+      return next();
+    }
+  } catch (error) {
+    return next(error);
+  }
+
+  return authenticate(req, res, () => authorize('ADMIN')(req, res, next));
+};
+
 // Manual database seed endpoint (safe: idempotent upserts)
-app.get('/api/seed', async (req, res) => {
+app.get('/api/seed', seedOnlyWhenEmptyOrAdmin, async (req, res) => {
   try {
     await seedDefaultData();
     const count = await prisma.user.count();
