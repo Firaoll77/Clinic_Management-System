@@ -275,6 +275,8 @@ export default function DoctorDashboardPage() {
 
   const [availableLabTechs, setAvailableLabTechs] = useState<LabTech[]>([]);
   const [labTests, setLabTests] = useState<LabTestOption[]>([]);
+  const [labTestsLoaded, setLabTestsLoaded] = useState(false);
+  const [labTestsError, setLabTestsError] = useState<string | null>(null);
 
   const [isAvailable, setIsAvailable] = useState<boolean>(true);
   const [showPrescriptionForm, setShowPrescriptionForm] = useState(false);
@@ -332,11 +334,22 @@ export default function DoctorDashboardPage() {
   const fetchLabTests = async () => {
     try {
       const response = await apiClient.get<{ labTests: LabTestOption[] }>('/medical/lab-tests');
-      if (response.data) {
-        setLabTests(response.data.labTests);
+      if (response.error) {
+        // apiClient resolves with an error instead of throwing; without this
+        // the form silently falls back to a free-text box that cannot be
+        // matched against the catalogue.
+        setLabTestsError(response.error);
+        setLabTests([]);
+        return;
       }
+      setLabTests(response.data?.labTests ?? []);
+      setLabTestsError(null);
     } catch (error) {
       console.error('Failed to fetch lab tests:', error);
+      setLabTestsError('Could not load the lab catalogue');
+      setLabTests([]);
+    } finally {
+      setLabTestsLoaded(true);
     }
   };
 
@@ -803,14 +816,20 @@ export default function DoctorDashboardPage() {
     if (!selectedPatient) return;
 
     try {
+      // The catalogue is the only source of valid tests; do not send a
+      // submission that the API is guaranteed to reject.
+      if (!labOrderForm.testId) {
+        showError('Select a lab test from the catalogue');
+        return;
+      }
+
       const response = await apiClient.post<{ labOrder: { id: string } }>('/lab/orders', {
         encounterId: (selectedPatient as any).encounterId || selectedPatient.id,
         patientId: selectedPatient.patientId,
         doctorId: user?.staffProfile?.id || user?.id || '',
         // Send the real catalogue test so the lab result is attached to the
-        // correct test. Fall back to free text only when no catalogue exists.
-        testIds: labOrderForm.testId ? [labOrderForm.testId] : undefined,
-        testType: labOrderForm.testId ? undefined : (labOrderForm.testType || undefined),
+        // correct test and the price comes from the catalogue.
+        testIds: [labOrderForm.testId],
         priority: labOrderForm.priority,
         notes: labOrderForm.notes
       });
@@ -1309,15 +1328,23 @@ export default function DoctorDashboardPage() {
                                 </option>
                               ))}
                             </select>
+                          ) : labTestsError ? (
+                            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                              <p>Could not load the lab catalogue: {labTestsError}</p>
+                              <button
+                                type="button"
+                                onClick={fetchLabTests}
+                                className="mt-1 font-medium underline"
+                              >
+                                Retry
+                              </button>
+                            </div>
+                          ) : !labTestsLoaded ? (
+                            <p className="text-xs text-gray-500">Loading lab catalogue…</p>
                           ) : (
-                            <input
-                              type="text"
-                              value={labOrderForm.testType}
-                              onChange={(e) => setLabOrderForm({...labOrderForm, testType: e.target.value})}
-                              className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
-                              placeholder="e.g. Complete Blood Count"
-                              required
-                            />
+                            <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
+                              No lab tests are configured. Ask an administrator to add tests to the lab catalogue.
+                            </p>
                           )}
                         </div>
                         <div>
@@ -1359,7 +1386,8 @@ export default function DoctorDashboardPage() {
                         </div>
                         <button
                           type="submit"
-                          className="w-full px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors text-sm font-medium"
+                          disabled={labTests.length === 0}
+                          className="w-full px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors text-sm font-medium disabled:bg-gray-300 disabled:cursor-not-allowed"
                         >
                           Create Lab Order
                         </button>

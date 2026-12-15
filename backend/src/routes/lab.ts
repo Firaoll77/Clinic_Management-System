@@ -176,27 +176,64 @@ router.post('/orders', authenticate, async (req: Request, res: Response) => {
     if (resolvedTestIds.length === 0 && labTestId) {
       resolvedTestIds = [labTestId];
     }
+
     if (resolvedTestIds.length === 0 && testType) {
-      const matched = await prisma.labTest.findFirst({
-        where: {
-          isActive: true,
-          OR: [
-            { name: { equals: String(testType).trim(), mode: 'insensitive' } },
-            { code: { equals: String(testType).trim(), mode: 'insensitive' } },
-          ],
-        },
-      });
-      if (matched) {
-        resolvedTestIds = [matched.id];
+      const raw = String(testType).trim();
+      const normalized = raw.replace(/^lab[-_\s]*/i, '').trim();
+
+      if (normalized) {
+        const activeTests = await prisma.labTest.findMany({
+          where: { isActive: true },
+          select: { id: true, name: true, code: true },
+        });
+
+        const exact = activeTests.filter(
+          (test) =>
+            test.name.toLowerCase() === raw.toLowerCase() ||
+            test.code.toLowerCase() === raw.toLowerCase()
+        );
+
+        // Fall back to a forgiving match so shorthand like "CBC" or
+        // "blood count" still resolves to the catalogue test.
+        const matches =
+          exact.length > 0
+            ? exact
+            : activeTests.filter(
+                (test) =>
+                  test.name.toLowerCase().includes(normalized.toLowerCase()) ||
+                  test.code.toLowerCase().includes(normalized.toLowerCase())
+              );
+
+        if (matches.length === 1) {
+          resolvedTestIds = [matches[0].id];
+        } else if (matches.length > 1) {
+          return res.status(400).json({
+            error: 'Ambiguous lab test',
+            message: `"${raw}" matches several tests: ${matches
+              .map((test) => `${test.name} (${test.code})`)
+              .join(', ')}. Choose one from the catalogue.`,
+          });
+        }
       }
     }
 
     resolvedTestIds = Array.from(new Set(resolvedTestIds)).filter(Boolean);
 
     if (resolvedTestIds.length === 0) {
+      const available = await prisma.labTest.findMany({
+        where: { isActive: true },
+        select: { name: true, code: true },
+        orderBy: { name: 'asc' },
+      });
+
       return res.status(400).json({
         error: 'No valid lab test selected',
-        message: 'Choose at least one active test from the lab catalogue',
+        message:
+          available.length > 0
+            ? `Choose a test from the lab catalogue: ${available
+                .map((test) => `${test.name} (${test.code})`)
+                .join(', ')}`
+            : 'No lab tests are configured yet. Ask an administrator to add tests to the lab catalogue.',
       });
     }
 
