@@ -165,7 +165,7 @@ router.get('/:id', authenticate, async (req: Request, res: Response) => {
     const userId = Array.isArray(id) ? id[0] : id;
 
     // Users can only view their own profile unless they're admin
-    if (req.user?.role !== 'ADMIN' && req.user?.userId !== id) {
+    if (req.user?.role !== 'ADMIN' && req.user?.userId !== userId) {
       return res.status(403).json({
         error: 'Forbidden',
         message: 'You can only view your own profile',
@@ -210,7 +210,7 @@ router.patch('/:id', authenticate, async (req: Request, res: Response) => {
     const userId = Array.isArray(id) ? id[0] : id;
 
     // Users can only update their own profile unless they're admin
-    if (req.user?.role !== 'ADMIN' && req.user?.userId !== id) {
+    if (req.user?.role !== 'ADMIN' && req.user?.userId !== userId) {
       return res.status(403).json({
         error: 'Forbidden',
         message: 'You can only update your own profile',
@@ -304,12 +304,15 @@ router.delete('/:id', authenticate, authorize('ADMIN'), async (req: Request, res
       });
     }
 
-    await prisma.user.delete({
+    // Clinical records keep pointing at this user (orders, signatures, audit
+    // rows), so deactivate the account instead of deleting the row.
+    await prisma.user.update({
       where: { id: userId },
+      data: { isActive: false },
     });
 
     res.json({
-      message: 'Staff member deleted successfully',
+      message: 'Staff member deactivated successfully',
     });
   } catch (error) {
     console.error('Delete user error:', error);

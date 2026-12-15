@@ -64,7 +64,7 @@ model Patient {
   gender            String
   phone             String
   email             String?
-  nationalId        String            @unique @map("national_id")
+  nationalId        String?           @unique @map("national_id")
   address           String?
   bloodGroup        String?           @map("blood_group")
   emergencyContact  String?           @map("emergency_contact")

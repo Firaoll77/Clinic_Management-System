@@ -17,6 +17,13 @@ export async function archiveInactivePatients() {
         lastActivityAt: {
           lt: sevenDaysAgo,
         },
+        // Never archive a patient who still has an open visit.
+        // Every encounter must be COMPLETED for the patient to be inactive.
+        encounters: {
+          none: {
+            visitStatus: { not: 'COMPLETED' },
+          },
+        },
       },
     });
 

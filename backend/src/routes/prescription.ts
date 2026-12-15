@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { authenticate, authorize } from '../middleware/auth';
+import { FeeService } from '../lib/feeService';
 
 const router = Router();
 
@@ -11,7 +12,7 @@ const router = Router();
 router.post('/', authenticate, authorize('DOCTOR'), async (req: Request, res: Response) => {
   try {
     const { encounterId, medications, instructions } = req.body;
-    const userId = (req as any).user.id;
+    const userId = req.user!.userId;
 
     if (!encounterId || !medications) {
       return res.status(400).json({
@@ -33,6 +34,26 @@ router.post('/', authenticate, authorize('DOCTOR'), async (req: Request, res: Re
       });
     }
 
+    if (encounter.visitStatus === 'COMPLETED') {
+      return res.status(409).json({
+        error: 'Encounter already completed',
+        message: 'A prescription cannot be added to a completed visit',
+      });
+    }
+
+    // A doctor may only prescribe on their own encounter. Encounters store
+    // either the user id or the staffProfile id depending on where they were
+    // created, so accept both forms.
+    const staff = await prisma.staffProfile.findUnique({ where: { userId } });
+    const ownedDoctorIds = [userId, staff?.id].filter(Boolean) as string[];
+
+    if (encounter.doctorId && !ownedDoctorIds.includes(encounter.doctorId)) {
+      return res.status(403).json({
+        error: 'Forbidden',
+        message: 'This encounter belongs to another doctor',
+      });
+    }
+
     // Create or update prescription
     const prescription = await prisma.prescription.upsert({
       where: { encounterId },
@@ -48,31 +69,16 @@ router.post('/', authenticate, authorize('DOCTOR'), async (req: Request, res: Re
       }
     });
 
-    // Add prescription fee to encounter fees
-    const prescriptionFee = await prisma.feeConfiguration.findUnique({
-      where: { feeType: 'PRESCRIPTION' }
-    });
-
-    if (prescriptionFee && prescriptionFee.isActive) {
-      await prisma.encounterFee.create({
-        data: {
-          encounterId,
-          feeType: 'PRESCRIPTION',
-          description: 'Prescription fee',
-          amount: prescriptionFee.amount,
-          loggedBy: userId
-        }
-      });
-
-      // Update patient's total expected fees
-      await prisma.patient.update({
-        where: { id: encounter.patientId },
-        data: {
-          totalExpectedFees: {
-            increment: prescriptionFee.amount
-          }
-        }
-      });
+    // Log the prescription fee once per encounter, and let FeeService
+    // recalculate the patient total instead of incrementing it twice.
+    try {
+      await FeeService.logEncounterFeeOnce(
+        encounterId,
+        'PRESCRIPTION',
+        userId
+      );
+    } catch (feeError) {
+      console.warn('Could not log prescription fee:', feeError);
     }
 
     res.status(201).json({
@@ -133,7 +139,7 @@ router.post('/:encounterId/print', authenticate, authorize('RECEPTIONIST'), asyn
   try {
     const { encounterId } = req.params;
     const id = Array.isArray(encounterId) ? encounterId[0] : encounterId;
-    const userId = (req as any).user.id;
+    const userId = req.user!.userId;
 
     const prescription = await prisma.prescription.update({
       where: { encounterId: id },
@@ -164,13 +170,14 @@ router.patch('/:id', authenticate, authorize('RECEPTIONIST'), async (req: Reques
   try {
     const { id } = req.params;
     const prescriptionId = Array.isArray(id) ? id[0] : id;
-    const { printedAt, printedBy } = req.body;
+    const { printedAt } = req.body;
 
     const prescription = await prisma.prescription.update({
       where: { id: prescriptionId },
       data: {
         printedAt: printedAt ? new Date(Array.isArray(printedAt) ? printedAt[0] : printedAt) : new Date(),
-        printedBy: Array.isArray(printedBy) ? printedBy[0] : printedBy
+        // Do not trust the client to name the user who printed it.
+        printedBy: req.user!.userId
       }
     });
 

@@ -1,5 +1,10 @@
 import { prisma } from './prisma';
 import { BillingAutomationService } from './billingAutomation';
+import {
+  recalculateLabCompletion,
+  resolveLabResultTarget,
+  syncLabOrderStatus,
+} from './labCompletion';
 
 /**
  * Laboratory Service
@@ -70,6 +75,8 @@ export class LabService {
     priority: string;
     notes?: string;
     testIds?: string[];
+    /** Keep fee logging in the route so the same test is not billed twice. */
+    skipBilling?: boolean;
   }) {
     try {
       const labOrder = await prisma.labOrder.create({
@@ -80,21 +87,26 @@ export class LabService {
         }
       });
 
-      // If test IDs are provided, create lab results immediately for billing
+      // If test IDs are provided, create one pending result per ordered test.
+      // An empty value (not the text "PENDING") means "not resulted yet".
       if (orderData.testIds && orderData.testIds.length > 0) {
-        for (const testId of orderData.testIds) {
+        const uniqueTestIds = Array.from(new Set(orderData.testIds));
+
+        for (const testId of uniqueTestIds) {
           await prisma.labResult.create({
             data: {
               labOrderId: labOrder.id,
               labTestId: testId,
-              value: 'PENDING',
+              value: '',
               enteredBy: orderData.doctorId
             }
           });
         }
 
-        // Trigger automatic billing for lab order
-        await BillingAutomationService.processLabOrderBilling(labOrder.id, orderData.encounterId);
+        // Trigger automatic billing for lab order unless the caller owns it.
+        if (!orderData.skipBilling) {
+          await BillingAutomationService.processLabOrderBilling(labOrder.id, orderData.encounterId);
+        }
       }
 
       // Get patient for notification
@@ -152,47 +164,51 @@ export class LabService {
     performedBy: string;
   }) {
     try {
-      const labResult = await prisma.labResult.create({
-        data: {
-          labOrderId: resultData.labOrderId,
-          labTestId: resultData.labTestId,
-          value: resultData.result,
-          flag: resultData.isAbnormal ? 'H' : 'N',
-          enteredBy: resultData.performedBy
-        },
-        include: {
-          labTest: true
-        }
-      });
+      const target = await resolveLabResultTarget(
+        resultData.labOrderId,
+        resultData.labTestId
+      );
 
-      // Get lab order for notification
-      const labOrder = await prisma.labOrder.findUnique({
-        where: { id: resultData.labOrderId }
-      });
+      if (!target.order || !target.labTestId) {
+        throw new Error('Lab order not found or has no pending test');
+      }
+
+      const labResult = target.existingResultId
+        ? await prisma.labResult.update({
+            where: { id: target.existingResultId },
+            data: {
+              value: resultData.result,
+              flag: resultData.isAbnormal ? 'H' : 'N',
+              enteredBy: resultData.performedBy,
+              enteredAt: new Date(),
+            },
+            include: {
+              labTest: true
+            }
+          })
+        : await prisma.labResult.create({
+            data: {
+              labOrderId: resultData.labOrderId,
+              labTestId: target.labTestId,
+              value: resultData.result,
+              flag: resultData.isAbnormal ? 'H' : 'N',
+              enteredBy: resultData.performedBy
+            },
+            include: {
+              labTest: true
+            }
+          });
 
       // Get patient for notification
       const patient = await prisma.patient.findUnique({
-        where: { id: labOrder?.patientId }
+        where: { id: target.order.patientId }
       });
 
-      // Update lab order status if all results are in
-      const orderResults = await prisma.labResult.findMany({
-        where: { labOrderId: resultData.labOrderId }
-      });
+      const labOrder = await syncLabOrderStatus(resultData.labOrderId);
+      await recalculateLabCompletion(target.order.encounterId, resultData.performedBy);
 
-      if (orderResults.length > 0) {
-        await prisma.labOrder.update({
-          where: { id: resultData.labOrderId },
-          data: { status: 'COMPLETED' }
-        });
-      }
-
-      // Use VisitRoutingService for consistent status transitions
-      const { VisitRoutingService } = require('./visitRouting');
-      await VisitRoutingService.completeLabOrder(resultData.labOrderId, resultData.performedBy);
-
-      // Create notification for doctor
-      if (labOrder) {
+      // Notify the ordering doctor only once the whole order is finished.
+      if (labOrder && labOrder.status === 'COMPLETED') {
         await prisma.notification.create({
           data: {
             userId: labOrder.orderedBy,

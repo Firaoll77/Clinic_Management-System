@@ -92,6 +92,18 @@ cd backend
 npx prisma studio
 ```
 
+> **Migration policy:** `prisma/migrations` is the single source of truth for the
+> database schema. `prisma migrate deploy` is the only command used to apply
+> schema changes to a deployed environment. Do **not** run `prisma db push`:
+> it changes the database without recording a migration, which is how this
+> project's database drifted from its migration history.
+
+### Apply Pending Migrations (deployed environments)
+```bash
+cd backend
+npx prisma migrate deploy
+```
+
 ### Create a New Migration
 ```bash
 cd backend

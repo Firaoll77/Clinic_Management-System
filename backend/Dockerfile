@@ -24,5 +24,7 @@ RUN npx prisma generate
 # Expose port
 EXPOSE 4000
 
-# Start the application in development mode
-CMD ["sh", "-c", "npx prisma migrate deploy || npx prisma db push && npm run dev"]
+# Apply migrations, then start the application in development mode.
+# Do not fall back to `db push`: it silently creates schema without recording
+# migrations, which is what previously left this database unbaselined.
+CMD ["sh", "-c", "npx prisma migrate deploy && npm run dev"]

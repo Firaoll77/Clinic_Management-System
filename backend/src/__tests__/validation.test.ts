@@ -28,7 +28,7 @@ describe('Validation Functions', () => {
     it('should reject patient with missing required fields', () => {
       const invalidPatient = {
         firstName: 'John',
-        // Missing lastName, dob, gender, phone, nationalId
+        // Missing lastName, dob, gender, phone (nationalId is optional)
       };
 
       const result = registerPatientSchema.safeParse(invalidPatient);

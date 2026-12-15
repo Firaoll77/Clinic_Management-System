@@ -471,6 +471,14 @@ export default function ReceptionistDashboardPage() {
       console.log('Encounter response:', encounterResponse);
 
       if (encounterResponse.error) {
+        // The API refuses a second open visit with 409. Point the receptionist
+        // at the existing visit instead of showing a generic failure.
+        if (/already has an active encounter|already checked in/i.test(encounterResponse.error)) {
+          showInfo('Patient is already checked in. Opening their current visit.');
+          fetchWaitingPatients();
+          return;
+        }
+
         showError(`Check-in failed: ${encounterResponse.error}`);
         return;
       }
@@ -636,23 +644,27 @@ export default function ReceptionistDashboardPage() {
   const handleMarkAsPaid = async (invoiceId: string) => {
     try {
       const response = await apiClient.patch(`/billing/invoices/${invoiceId}/mark-paid`);
-      if (response.data) {
-        showSuccess('Invoice marked as paid!');
-        fetchInvoices();
-        setShowInvoiceModal(false);
 
-        // Auto-discharge patient if encounter exists
-        if (selectedInvoice && selectedInvoice.encounterId) {
-          try {
-            await apiClient.patch(`/encounters/${selectedInvoice.encounterId}/discharge`, {
-              dischargeNotes: 'Auto-discharged after payment'
-            });
-            showSuccess('Patient automatically discharged!');
-            fetchWaitingPatients();
-          } catch (dischargeError) {
-            console.error('Auto-discharge failed:', dischargeError);
-            // Don't alert on auto-discharge failure, payment was successful
-          }
+      if (response.error) {
+        showError(`Failed to mark invoice as paid: ${response.error}`);
+        return;
+      }
+
+      showSuccess('Invoice marked as paid!');
+      fetchInvoices();
+      setShowInvoiceModal(false);
+
+      // Auto-discharge patient if encounter exists
+      if (selectedInvoice && selectedInvoice.encounterId) {
+        const dischargeResponse = await apiClient.patch(`/encounters/${selectedInvoice.encounterId}/discharge`, {
+          dischargeNotes: 'Auto-discharged after payment'
+        });
+
+        if (dischargeResponse.error) {
+          console.error('Auto-discharge failed:', dischargeResponse.error);
+        } else {
+          showSuccess('Patient automatically discharged!');
+          fetchWaitingPatients();
         }
       }
     } catch (error) {
@@ -666,10 +678,12 @@ export default function ReceptionistDashboardPage() {
       const response = await apiClient.patch(`/encounters/${encounterId}/discharge`, {
         dischargeNotes: 'Discharged after payment'
       });
-      if (response.data) {
-        showSuccess('Patient discharged successfully!');
-        fetchWaitingPatients();
+      if (response.error) {
+        showError(`Failed to discharge patient: ${response.error}`);
+        return;
       }
+      showSuccess('Patient discharged successfully!');
+      fetchWaitingPatients();
     } catch (error) {
       console.error('Failed to discharge patient:', error);
       showError('Failed to discharge patient. Please try again.');

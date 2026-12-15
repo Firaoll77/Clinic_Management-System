@@ -1,4 +1,5 @@
 import { prisma } from './prisma';
+import { ensureInvoiceForEncounter } from './invoiceService';
 
 // Fee type enum values (matching Prisma schema)
 export enum FeeType {
@@ -7,6 +8,7 @@ export enum FeeType {
   NURSE_EXAMINATION = 'NURSE_EXAMINATION',
   DOCTOR_CONSULTATION = 'DOCTOR_CONSULTATION',
   LAB_TEST = 'LAB_TEST',
+  PRESCRIPTION = 'PRESCRIPTION',
   PROCEDURE = 'PROCEDURE'
 }
 
@@ -100,7 +102,32 @@ export class FeeService {
       }
     });
 
-    // Automatically sync patient totalExpectedFees so reception dashboard shows accurate total
+    // Keep the reception total in step with the fee ledger.
+    await this.syncPatientExpectedTotal(encounterId);
+
+    // An invoice only exists once the visit reaches checkout. If a late fee is
+    // added while the visit is already in billing, fold it into that invoice.
+    try {
+      const encounter = await prisma.encounter.findUnique({
+        where: { id: encounterId },
+        select: { visitStatus: true },
+      });
+
+      if (encounter && ['BILLING', 'COMPLETED'].includes(encounter.visitStatus)) {
+        await ensureInvoiceForEncounter(encounterId, loggedBy);
+      }
+    } catch (invoiceErr) {
+      console.error('Failed to mirror encounter fee onto invoice:', invoiceErr);
+    }
+
+    return encounterFee;
+  }
+
+  /**
+   * Recalculate patient.totalExpectedFees from all of their encounter fees.
+   * Safe to call repeatedly; it sets the value instead of incrementing it.
+   */
+  static async syncPatientExpectedTotal(encounterId: string) {
     try {
       const encounter = await prisma.encounter.findUnique({
         where: { id: encounterId },
@@ -119,8 +146,30 @@ export class FeeService {
     } catch (syncErr) {
       console.error('Failed to sync patient totalExpectedFees:', syncErr);
     }
+  }
 
-    return encounterFee;
+  /**
+   * Log a fee only once per encounter/fee type.
+   * Retries and repeated UI actions must not inflate the patient's bill.
+   */
+  static async logEncounterFeeOnce(
+    encounterId: string,
+    feeType: string,
+    loggedBy: string,
+    customAmount?: number
+  ) {
+    const existing = await prisma.encounterFee.findFirst({
+      where: {
+        encounterId,
+        feeType: feeType as any,
+      },
+    });
+
+    if (existing) {
+      return existing;
+    }
+
+    return this.logEncounterFee(encounterId, feeType, loggedBy, customAmount);
   }
 
   /**

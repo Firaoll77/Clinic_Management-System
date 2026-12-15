@@ -684,8 +684,8 @@ For support, please refer to the project documentation in the repository or cont
 **Status**: Production Ready (Walk-in/Triage-based System with Billing & Lab Integration)
 
 
-# Apply database schema updates inside API container
-docker exec -it clinic_api npx prisma db push --accept-data-loss
+# Apply pending migrations inside API container (never use `db push` in production)
+docker exec -it clinic_api npx prisma migrate deploy
 
 # Re-run initial seed data (create default users & catalogue items)
 docker exec -it clinic_api npx prisma db seed

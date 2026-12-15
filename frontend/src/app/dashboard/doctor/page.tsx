@@ -161,10 +161,19 @@ interface PrescriptionForm {
 }
 
 interface LabOrderForm {
+  testId: string;
   testType: string;
   priority: 'routine' | 'urgent' | 'stat';
   notes: string;
   labTechId: string;
+}
+
+interface LabTestOption {
+  id: string;
+  code: string;
+  name: string;
+  price: number | string;
+  department?: string;
 }
 
 interface User {
@@ -257,6 +266,7 @@ export default function DoctorDashboardPage() {
   const [currentEncounterId, setCurrentEncounterId] = useState<string | null>(null);
 
   const [labOrderForm, setLabOrderForm] = useState<LabOrderForm>({
+    testId: '',
     testType: '',
     priority: 'routine' as 'routine' | 'urgent' | 'stat',
     notes: '',
@@ -264,6 +274,7 @@ export default function DoctorDashboardPage() {
   });
 
   const [availableLabTechs, setAvailableLabTechs] = useState<LabTech[]>([]);
+  const [labTests, setLabTests] = useState<LabTestOption[]>([]);
 
   const [isAvailable, setIsAvailable] = useState<boolean>(true);
   const [showPrescriptionForm, setShowPrescriptionForm] = useState(false);
@@ -318,6 +329,17 @@ export default function DoctorDashboardPage() {
     }
   };
 
+  const fetchLabTests = async () => {
+    try {
+      const response = await apiClient.get<{ labTests: LabTestOption[] }>('/medical/lab-tests');
+      if (response.data) {
+        setLabTests(response.data.labTests);
+      }
+    } catch (error) {
+      console.error('Failed to fetch lab tests:', error);
+    }
+  };
+
   const fetchDoctorPatients = async (silent = false) => {
     if (!silent) setLoading(true);
     try {
@@ -351,6 +373,7 @@ export default function DoctorDashboardPage() {
     fetchDoctorPatients();
     fetchAvailableLabTechs();
     fetchDoctorAvailability();
+    fetchLabTests();
 
     // Initialize workflow steps
     setWorkflowSteps(['intake', 'vitals', 'encounter', 'orders', 'lab-results', 'prescription']);
@@ -368,10 +391,12 @@ export default function DoctorDashboardPage() {
       const response = await apiClient.post(`/assignments/doctor/assignment/${assignmentId}/respond`, {
         action: 'accept'
       });
-      if (response.data) {
-        showSuccess('Patient accepted into consultation!');
-        fetchDoctorPatients(true);
+      if (response.error) {
+        showError(response.error);
+        return;
       }
+      showSuccess('Patient accepted into consultation!');
+      fetchDoctorPatients(true);
     } catch (error) {
       console.error('Failed to accept patient:', error);
       showError('Failed to accept patient');
@@ -391,12 +416,15 @@ export default function DoctorDashboardPage() {
         instructions: prescription.instructions
       });
 
-      if (response.data) {
-        showSuccess('Prescription saved successfully!');
-        setShowPrescriptionForm(false);
-        if (selectedPatient) {
-          fetchPatientData(selectedPatient.patientId, encId);
-        }
+      if (response.error) {
+        showError(response.error);
+        return;
+      }
+
+      showSuccess('Prescription saved successfully!');
+      setShowPrescriptionForm(false);
+      if (selectedPatient) {
+        fetchPatientData(selectedPatient.patientId, encId);
       }
     } catch (error) {
       console.error('Failed to create prescription:', error);
@@ -407,10 +435,12 @@ export default function DoctorDashboardPage() {
   const handleSendToDoctor = async (encounterId: string) => {
     try {
       const response = await apiClient.post(`/medical/encounters/${encounterId}/send-to-doctor`, {});
-      if (response.data) {
-        showSuccess('Patient sent back to doctor consultation!');
-        fetchDoctorPatients(true);
+      if (response.error) {
+        showError(response.error);
+        return;
       }
+      showSuccess('Patient sent back to doctor consultation!');
+      fetchDoctorPatients(true);
     } catch (error) {
       console.error('Failed to send to doctor:', error);
       showError('Failed to send patient to doctor');
@@ -429,14 +459,17 @@ export default function DoctorDashboardPage() {
         instructions: prescription.instructions
       });
 
-      if (response.data) {
-        completeStep('prescription');
-        showSuccess('Consultation completed and patient sent to billing!');
-        setShowPrescriptionForm(false);
-        setPrescription({ medications: '', instructions: '' });
-        fetchDoctorPatients(true);
-        setSelectedPatient(null);
+      if (response.error) {
+        showError(response.error);
+        return;
       }
+
+      completeStep('prescription');
+      showSuccess('Consultation completed and patient sent to billing!');
+      setShowPrescriptionForm(false);
+      setPrescription({ medications: '', instructions: '' });
+      fetchDoctorPatients(true);
+      setSelectedPatient(null);
     } catch (error) {
       console.error('Failed to complete consultation:', error);
       showError('Failed to complete consultation');
@@ -774,7 +807,10 @@ export default function DoctorDashboardPage() {
         encounterId: (selectedPatient as any).encounterId || selectedPatient.id,
         patientId: selectedPatient.patientId,
         doctorId: user?.staffProfile?.id || user?.id || '',
-        testType: labOrderForm.testType,
+        // Send the real catalogue test so the lab result is attached to the
+        // correct test. Fall back to free text only when no catalogue exists.
+        testIds: labOrderForm.testId ? [labOrderForm.testId] : undefined,
+        testType: labOrderForm.testId ? undefined : (labOrderForm.testType || undefined),
         priority: labOrderForm.priority,
         notes: labOrderForm.notes
       });
@@ -786,14 +822,14 @@ export default function DoctorDashboardPage() {
 
       // If a lab technician was selected, assign them to the lab order
       if (labOrderForm.labTechId && response.data?.labOrder?.id) {
-        try {
-          await apiClient.post('/assignments/lab-tech/assign', {
-            labOrderId: response.data.labOrder.id,
-            labTechId: labOrderForm.labTechId
-          });
-        } catch (assignmentError) {
-          console.error('Failed to assign lab technician:', assignmentError);
-          showError('Lab order created but failed to assign lab technician');
+        const assignmentResponse = await apiClient.post('/assignments/lab-tech/assign', {
+          labOrderId: response.data.labOrder.id,
+          labTechId: labOrderForm.labTechId
+        });
+
+        if (assignmentResponse.error) {
+          console.error('Failed to assign lab technician:', assignmentResponse.error);
+          showError(`Lab order created but technician assignment failed: ${assignmentResponse.error}`);
         }
       }
 
@@ -803,6 +839,7 @@ export default function DoctorDashboardPage() {
       if (nextStep) setCurrentStep(nextStep);
       
       setLabOrderForm({
+        testId: '',
         testType: '',
         priority: 'routine',
         notes: '',
@@ -1258,13 +1295,30 @@ export default function DoctorDashboardPage() {
                       <form onSubmit={handleLabOrderSubmit} className="space-y-3">
                         <div>
                           <label className="block text-xs font-medium text-gray-700 mb-1">Test Type</label>
-                          <input
-                            type="text"
-                            value={labOrderForm.testType}
-                            onChange={(e) => setLabOrderForm({...labOrderForm, testType: e.target.value})}
-                            className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
-                            required
-                          />
+                          {labTests.length > 0 ? (
+                            <select
+                              value={labOrderForm.testId}
+                              onChange={(e) => setLabOrderForm({...labOrderForm, testId: e.target.value})}
+                              className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
+                              required
+                            >
+                              <option value="">Select a lab test</option>
+                              {labTests.map((test) => (
+                                <option key={test.id} value={test.id}>
+                                  {test.name} ({test.code}) — {formatCurrency(Number(test.price))}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              type="text"
+                              value={labOrderForm.testType}
+                              onChange={(e) => setLabOrderForm({...labOrderForm, testType: e.target.value})}
+                              className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-sm"
+                              placeholder="e.g. Complete Blood Count"
+                              required
+                            />
+                          )}
                         </div>
                         <div>
                           <label className="block text-xs font-medium text-gray-700 mb-1">Priority</label>

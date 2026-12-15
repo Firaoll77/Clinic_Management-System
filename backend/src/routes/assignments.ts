@@ -151,8 +151,23 @@ router.post('/doctor/assign', async (req, res) => {
       });
     }
 
-    // Create doctor assignment
-    const assignment = await prisma.doctorAssignment.create({
+    // Idempotent: repeated assignment must not create duplicate queue cards.
+    const existingAssignment = await prisma.doctorAssignment.findFirst({
+      where: {
+        encounterId,
+        doctorId: doctor.id,
+        status: { in: ['PENDING', 'ACCEPTED'] },
+      },
+      include: {
+        encounter: {
+          include: {
+            patient: true,
+          },
+        },
+      },
+    });
+
+    const assignment = existingAssignment || await prisma.doctorAssignment.create({
       data: {
         encounterId,
         doctorId: doctor.id,
@@ -244,8 +259,23 @@ router.post('/nurse/assign', async (req, res) => {
       });
     }
 
-    // Create nurse assignment using canonical nurse.id
-    const assignment = await prisma.nurseAssignment.create({
+    // Idempotent: repeated clicks must not create duplicate queue cards.
+    const existingAssignment = await prisma.nurseAssignment.findFirst({
+      where: {
+        encounterId,
+        nurseId: nurse.id,
+        status: { in: ['PENDING', 'ACCEPTED'] },
+      },
+      include: {
+        encounter: {
+          include: {
+            patient: true,
+          },
+        },
+      },
+    });
+
+    const assignment = existingAssignment || await prisma.nurseAssignment.create({
       data: {
         encounterId,
         nurseId: nurse.id,
@@ -261,7 +291,7 @@ router.post('/nurse/assign', async (req, res) => {
       },
     });
 
-    console.log('Assignment created:', assignment);
+    console.log('Assignment ready:', assignment);
 
     // Update encounter status
     await prisma.encounter.update({
@@ -274,7 +304,7 @@ router.post('/nurse/assign', async (req, res) => {
 
     // Log triage fee when nurse is assigned
     try {
-      await FeeService.logEncounterFee(
+      await FeeService.logEncounterFeeOnce(
         encounterId,
         FeeType.TRIAGE,
         userId || 'system'
@@ -477,6 +507,47 @@ router.post('/lab-tech/assignment/:id/respond', async (req, res) => {
     const { action, rejectionReason } = req.body; // action: 'accept', 'reject', or 'complete'
     const userId = req.user?.userId;
 
+    // Orders with no real assignment are exposed to the lab queue with a
+    // synthetic id ("order-<labOrderId>"). Responding to one of those must not
+    // 404 — accepting it claims the order for this technician.
+    if (id.startsWith('order-')) {
+      if (!userId) {
+        return res.status(401).json({ error: 'Unauthorized' });
+      }
+
+      const labOrderId = id.slice('order-'.length);
+
+      if (action === 'accept') {
+        const existing = await prisma.labAssignment.findFirst({
+          where: { labOrderId, labTechId: userId },
+        });
+
+        if (existing) {
+          await prisma.labAssignment.update({
+            where: { id: existing.id },
+            data: { status: 'ACCEPTED', acceptedAt: new Date() },
+          });
+        } else {
+          await prisma.labAssignment.create({
+            data: {
+              labOrderId,
+              labTechId: userId,
+              assignedBy: userId,
+              status: 'ACCEPTED',
+              acceptedAt: new Date(),
+            },
+          });
+        }
+      } else if (action === 'complete') {
+        await prisma.labAssignment.updateMany({
+          where: { labOrderId, status: { in: ['PENDING', 'ACCEPTED'] } },
+          data: { status: 'COMPLETED', completedAt: new Date() },
+        });
+      }
+
+      return res.json({ success: true });
+    }
+
     const assignment = await prisma.labAssignment.findUnique({
       where: { id },
       include: { labOrder: true },
@@ -580,7 +651,27 @@ router.post('/lab-tech/assign', async (req, res) => {
       });
     }
 
-    const assignment = await prisma.labAssignment.create({
+    // Idempotent: repeated assignment must not create duplicate lab queue cards.
+    const existingAssignment = await prisma.labAssignment.findFirst({
+      where: {
+        labOrderId,
+        labTechId: labTech.id,
+        status: { in: ['PENDING', 'ACCEPTED'] },
+      },
+      include: {
+        labOrder: {
+          include: {
+            encounter: {
+              include: {
+                patient: true,
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const assignment = existingAssignment || await prisma.labAssignment.create({
       data: {
         labOrderId,
         labTechId: labTech.id,
@@ -649,6 +740,9 @@ router.get('/lab-tech/my-assignments', async (req, res) => {
       include: {
         labOrder: {
           include: {
+            results: {
+              include: { labTest: true },
+            },
             encounter: {
               include: {
                 patient: true,
@@ -667,7 +761,9 @@ router.get('/lab-tech/my-assignments', async (req, res) => {
 
     const unassignedOrders = await prisma.labOrder.findMany({
       where: {
-        status: 'ORDERED',
+        // Keep partially-entered orders in the queue so a technician can
+        // finish the remaining tests.
+        status: { in: ['ORDERED', 'IN_PROGRESS'] },
         id: { notIn: Array.from(assignedOrderIds) },
         labAssignments: {
           none: {
@@ -676,6 +772,9 @@ router.get('/lab-tech/my-assignments', async (req, res) => {
         },
       },
       include: {
+        results: {
+          include: { labTest: true },
+        },
         encounter: {
           include: {
             patient: true,
@@ -731,6 +830,10 @@ router.post('/nurse/examination/complete', async (req, res) => {
     } = req.body;
     const userId = req.user?.userId;
 
+    if (!encounterId || !doctorId) {
+      return res.status(400).json({ error: 'encounterId and doctorId are required' });
+    }
+
     const staffProfile = await prisma.staffProfile.findUnique({
       where: { userId },
     });
@@ -765,6 +868,19 @@ router.post('/nurse/examination/complete', async (req, res) => {
       where: { id: encounterId },
       include: { patient: true },
     });
+
+    if (!existingEncounter) {
+      return res.status(404).json({ error: 'Encounter not found' });
+    }
+
+    // Examination completion is only valid while the patient is still with
+    // the nurse. It must not pull a patient back from lab or billing.
+    if (!['TRIAGE', 'NURSE_EXAMINATION', 'WAITING_FOR_DOCTOR'].includes(existingEncounter.visitStatus)) {
+      return res.status(409).json({
+        error: 'Encounter is no longer in nursing',
+        message: `A visit in ${existingEncounter.visitStatus} cannot be completed by a nurse`,
+      });
+    }
 
     // Build structured subjective
     const parts: string[] = [];
@@ -867,7 +983,7 @@ router.post('/nurse/examination/complete', async (req, res) => {
 
     // Log nurse examination fee
     try {
-      await FeeService.logEncounterFee(
+      await FeeService.logEncounterFeeOnce(
         encounterId,
         FeeType.NURSE_EXAMINATION,
         userId || 'system'
@@ -891,8 +1007,23 @@ router.post('/nurse/examination/complete', async (req, res) => {
       });
     }
 
-    // Create doctor assignment
-    const doctorAssignment = await prisma.doctorAssignment.create({
+    // Idempotent: repeated examination completion must not duplicate the card.
+    const existingDoctorAssignment = await prisma.doctorAssignment.findFirst({
+      where: {
+        encounterId,
+        doctorId: doctor.id,
+        status: { in: ['PENDING', 'ACCEPTED'] },
+      },
+      include: {
+        encounter: {
+          include: {
+            patient: true,
+          },
+        },
+      },
+    });
+
+    const doctorAssignment = existingDoctorAssignment || await prisma.doctorAssignment.create({
       data: {
         encounterId,
         doctorId: doctor.id,
@@ -1083,7 +1214,7 @@ router.post('/doctor/assignment/:id/respond', async (req, res) => {
 
       // Log doctor consultation fee
       try {
-        await FeeService.logEncounterFee(
+        await FeeService.logEncounterFeeOnce(
           encounterId,
           FeeType.DOCTOR_CONSULTATION,
           userId || 'system'
@@ -1119,9 +1250,25 @@ router.post('/staff/toggle-availability', async (req, res) => {
       return res.status(400).json({ error: 'User ID required' });
     }
 
-    const staffProfile = await prisma.staffProfile.update({
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { username: true, role: true },
+    });
+
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    // Upsert so a missing staff profile does not crash the dashboard toggle.
+    const staffProfile = await prisma.staffProfile.upsert({
       where: { userId },
-      data: { isAvailable },
+      update: { isAvailable },
+      create: {
+        userId,
+        fullName: user.username,
+        specialization: user.role,
+        isAvailable,
+      },
     });
 
     res.json({ staffProfile });

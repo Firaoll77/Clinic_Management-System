@@ -4,7 +4,12 @@ import { authenticate, authorize } from '../middleware/auth';
 import { FeeService } from '../lib/feeService';
 import { FeeType } from '../lib/feeService';
 import { BillingAutomationService } from '../lib/billingAutomation';
-import { VisitRoutingService } from '../lib/visitRouting';
+import {
+  isLabOrderFinished,
+  isLabResultEntered,
+  recalculateLabCompletion,
+  syncLabOrderStatus,
+} from '../lib/labCompletion';
 
 const router = Router();
 
@@ -284,6 +289,24 @@ router.post('/patients/encounter', authenticate, async (req: Request, res: Respo
       });
     }
 
+    // One patient can only have one open visit at a time.
+    // This prevents double check-in and duplicate registration fees.
+    const activeEncounter = await prisma.encounter.findFirst({
+      where: {
+        patientId,
+        visitStatus: { not: 'COMPLETED' },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (activeEncounter) {
+      return res.status(409).json({
+        error: 'Patient already has an active encounter',
+        message: 'This patient is already checked in. Complete the current visit first.',
+        encounter: activeEncounter,
+      });
+    }
+
     const encounter = await prisma.encounter.create({
       data: {
         patientId,
@@ -311,7 +334,7 @@ router.post('/patients/encounter', authenticate, async (req: Request, res: Respo
 
     // Log initial registration fee
     try {
-      await FeeService.logEncounterFee(
+      await FeeService.logEncounterFeeOnce(
         encounter.id,
         FeeType.REGISTRATION,
         userId || 'system'
@@ -370,15 +393,25 @@ router.patch('/patients/encounter/assign-doctor', authenticate, async (req: Requ
       },
     });
 
-    // Create doctor assignment
-    await prisma.doctorAssignment.create({
-      data: {
+    // Idempotent: reassigning the same doctor must not duplicate the card.
+    const existingAssignment = await prisma.doctorAssignment.findFirst({
+      where: {
         encounterId: encounter.id,
         doctorId: resolvedDoctorId,
-        assignedBy: userId || '',
-        status: 'PENDING',
+        status: { in: ['PENDING', 'ACCEPTED'] },
       },
     });
+
+    if (!existingAssignment) {
+      await prisma.doctorAssignment.create({
+        data: {
+          encounterId: encounter.id,
+          doctorId: resolvedDoctorId,
+          assignedBy: userId || '',
+          status: 'PENDING',
+        },
+      });
+    }
 
     // Log activity
     await prisma.activityLog.create({
@@ -492,7 +525,7 @@ router.get('/encounters/:id', authenticate, async (req: Request, res: Response) 
 router.post('/encounters/:id/send-to-doctor', authenticate, authorize('DOCTOR'), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const userId = (req as any).user.id;
+    const userId = req.user!.userId;
 
     const encounter = await prisma.encounter.update({
       where: { id: Array.isArray(id) ? id[0] : id },
@@ -533,13 +566,52 @@ router.post('/encounters/:id/complete-consultation', authenticate, authorize('DO
   try {
     const { id } = req.params;
     const { medications, instructions } = req.body;
-    const userId = req.user?.userId || (req as any)?.user?.id || '';
+    const userId = req.user!.userId;
 
     const encounterId = Array.isArray(id) ? id[0] : id;
 
+    // A consultation cannot close while ordered lab work is still outstanding:
+    // the results would arrive after the visit moved to billing and the doctor
+    // would never see them.
+    const encounterForCheck = await prisma.encounter.findUnique({
+      where: { id: encounterId },
+      include: {
+        labOrders: {
+          include: { results: { select: { value: true } } },
+        },
+      },
+    });
+
+    if (!encounterForCheck) {
+      return res.status(404).json({
+        error: 'Encounter not found',
+        message: 'The requested encounter does not exist',
+      });
+    }
+
+    if (encounterForCheck.visitStatus === 'COMPLETED') {
+      return res.status(409).json({
+        error: 'Encounter already completed',
+        message: 'This visit has already been completed',
+      });
+    }
+
+    const pendingLabOrders = encounterForCheck.labOrders.filter(
+      (order) => !isLabOrderFinished(order)
+    );
+
+    if (pendingLabOrders.length > 0) {
+      return res.status(409).json({
+        error: 'Lab results are still pending',
+        message:
+          'Wait for all ordered lab results before completing the consultation, or cancel the outstanding lab orders.',
+        pendingLabOrders: pendingLabOrders.map((order) => order.id),
+      });
+    }
+
     // Log doctor consultation fee
     try {
-      await FeeService.logEncounterFee(
+      await FeeService.logEncounterFeeOnce(
         encounterId,
         FeeType.DOCTOR_CONSULTATION,
         userId || 'system'
@@ -566,7 +638,7 @@ router.post('/encounters/:id/complete-consultation', authenticate, authorize('DO
 
       // Add prescription fee to encounter fees
       try {
-        await FeeService.logEncounterFee(
+        await FeeService.logEncounterFeeOnce(
           encounterId,
           'PRESCRIPTION',
           userId || 'system'
@@ -632,7 +704,6 @@ router.post('/patients/:patientId/encounters', authenticate, async (req: Request
     const {
       doctorId,
       nurseId,
-      visitStatus,
       chiefComplaint,
       subjective,
       objective,
@@ -654,10 +725,13 @@ router.post('/patients/:patientId/encounters', authenticate, async (req: Request
     }
 
     // Check if there's an active encounter in progress for this patient
+    // Treat every non-completed visit as active. Limiting this to only three
+    // statuses created a second encounter when the doctor saved notes during
+    // lab review or after labs were ordered.
     const activeEncounter = await prisma.encounter.findFirst({
       where: {
         patientId: actualPatientId,
-        visitStatus: { in: ['WAITING_FOR_DOCTOR', 'DOCTOR_CONSULT', 'TRIAGE'] },
+        visitStatus: { not: 'COMPLETED' },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -676,7 +750,8 @@ router.post('/patients/:patientId/encounters', authenticate, async (req: Request
           labResultInterpretation: labResultInterpretation || undefined,
           doctorId: resolvedDoctorId || undefined,
           nurseId: nurseId || undefined,
-          visitStatus: visitStatus || 'DOCTOR_CONSULT',
+          // Visit status is owned by the routing endpoints; saving notes must
+          // never move a patient backwards or close a visit.
         },
       });
     } else {
@@ -692,7 +767,7 @@ router.post('/patients/:patientId/encounters', authenticate, async (req: Request
           plan: plan || undefined,
           icd10Code: icd10Code || undefined,
           labResultInterpretation: labResultInterpretation || undefined,
-          visitStatus: visitStatus || (resolvedDoctorId ? 'DOCTOR_CONSULT' : 'TRIAGE'),
+          visitStatus: resolvedDoctorId ? 'DOCTOR_CONSULT' : 'TRIAGE',
         },
       });
     }
@@ -740,6 +815,23 @@ router.post('/encounters', authenticate, async (req: Request, res: Response) => 
       return res.status(400).json({
         error: 'Missing required fields',
         message: 'patientId and doctorId are required',
+      });
+    }
+
+    // One open visit per patient, on every encounter-creation path.
+    const activeEncounter = await prisma.encounter.findFirst({
+      where: {
+        patientId,
+        visitStatus: { not: 'COMPLETED' },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (activeEncounter) {
+      return res.status(409).json({
+        error: 'Patient already has an active encounter',
+        message: 'This patient already has an open visit. Use the existing encounter.',
+        encounter: activeEncounter,
       });
     }
 
@@ -837,9 +929,10 @@ router.patch('/encounters/:id', authenticate, async (req: Request, res: Response
  * POST /api/medical/encounters/:encounterId/vitals
  * Add vitals to an encounter
  */
-router.post('/encounters/:encounterId/vitals', authenticate, async (req: Request, res: Response) => {
+router.post('/encounters/:encounterId/vitals', authenticate, authorize('DOCTOR', 'NURSE', 'ADMIN'), async (req: Request, res: Response) => {
   try {
     const { encounterId } = req.params;
+    const actualEncounterId = Array.isArray(encounterId) ? encounterId[0] : encounterId;
     const { 
       temperatureC, 
       systolic, 
@@ -851,6 +944,25 @@ router.post('/encounters/:encounterId/vitals', authenticate, async (req: Request
       heightCm 
     } = req.body;
 
+    const encounter = await prisma.encounter.findUnique({
+      where: { id: actualEncounterId },
+      select: { visitStatus: true },
+    });
+
+    if (!encounter) {
+      return res.status(404).json({
+        error: 'Encounter not found',
+        message: 'The requested encounter does not exist',
+      });
+    }
+
+    if (encounter.visitStatus === 'COMPLETED') {
+      return res.status(409).json({
+        error: 'Encounter already completed',
+        message: 'Vitals cannot be added to a completed visit',
+      });
+    }
+
     // Calculate BMI if weight and height are provided
     let bmi = null;
     if (weightKg && heightCm) {
@@ -860,7 +972,7 @@ router.post('/encounters/:encounterId/vitals', authenticate, async (req: Request
 
     const vital = await prisma.vital.create({
       data: {
-        encounterId: Array.isArray(encounterId) ? encounterId[0] : encounterId,
+        encounterId: actualEncounterId,
         temperatureC,
         systolic,
         diastolic,
@@ -977,10 +1089,21 @@ router.post('/encounters/:encounterId/lab-orders', authenticate, async (req: Req
  * PATCH /api/medical/lab-results/:id
  * Update lab result
  */
-router.patch('/lab-results/:id', authenticate, async (req: Request, res: Response) => {
+router.patch(
+  '/lab-results/:id',
+  authenticate,
+  authorize('LAB_TECH', 'ADMIN', 'DOCTOR'),
+  async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { value, flag, referenceRange } = req.body;
+
+    if (value !== undefined && !isLabResultEntered(value)) {
+      return res.status(400).json({
+        error: 'Invalid result value',
+        message: 'A result cannot be cleared to an empty value',
+      });
+    }
 
     const labResult = await prisma.labResult.update({
       where: { id: Array.isArray(id) ? id[0] : id },
@@ -995,34 +1118,16 @@ router.patch('/lab-results/:id', authenticate, async (req: Request, res: Respons
       },
     });
 
-    // Update lab order status if all results are completed
-    const labOrder = await prisma.labOrder.findUnique({
-      where: { id: labResult.labOrderId },
-      include: { results: true },
-    });
-
-    const allCompleted = labOrder?.results.every((r) => r.value !== '');
-    if (allCompleted) {
-      await prisma.labOrder.update({
-        where: { id: labResult.labOrderId },
-        data: {
-          status: 'COMPLETED',
-          completedAt: new Date(),
-        },
-      });
-
-      // AUTOMATED VISIT ROUTING: Change visit status to LAB_RESULTS_READY when lab results are completed
-      try {
-        await VisitRoutingService.completeLabOrder(labResult.labOrderId, req.user?.userId || '');
-      } catch (routingError) {
-        console.error('Automated visit routing failed:', routingError);
-        // Continue with response even if routing fails
-      }
+    // Recompute order and visit status from the stored results.
+    const labOrder = await syncLabOrderStatus(labResult.labOrderId);
+    if (labOrder) {
+      await recalculateLabCompletion(labOrder.encounterId, req.user?.userId);
     }
 
     res.json({
       message: 'Lab result updated successfully',
       labResult,
+      labOrder,
     });
   } catch (error) {
     console.error('Update lab result error:', error);
@@ -1031,7 +1136,8 @@ router.patch('/lab-results/:id', authenticate, async (req: Request, res: Respons
       message: 'An error occurred while updating the lab result',
     });
   }
-});
+  }
+);
 
 /**
  * GET /api/medical/lab-tests

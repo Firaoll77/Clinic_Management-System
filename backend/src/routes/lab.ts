@@ -2,6 +2,13 @@ import { Router, Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { authenticate, authorize } from '../middleware/auth';
 import { LabService } from '../lib/labService';
+import { FeeService } from '../lib/feeService';
+import {
+  isLabResultEntered,
+  recalculateLabCompletion,
+  resolveLabResultTarget,
+  syncLabOrderStatus,
+} from '../lib/labCompletion';
 
 const router = Router();
 
@@ -128,7 +135,7 @@ router.post('/orders', authenticate, async (req: Request, res: Response) => {
       });
     }
 
-    const { encounterId, patientId, doctorId, priority, notes, testIds } = req.body;
+    const { encounterId, patientId, doctorId, priority, notes, testIds, labTestId, testType } = req.body;
     const resolvedDoctorId = doctorId || req.user?.userId;
 
     if (!encounterId || !patientId || !resolvedDoctorId) {
@@ -138,26 +145,105 @@ router.post('/orders', authenticate, async (req: Request, res: Response) => {
       });
     }
 
+    const encounter = await prisma.encounter.findUnique({
+      where: { id: encounterId },
+    });
+
+    if (!encounter) {
+      return res.status(404).json({
+        error: 'Encounter not found',
+        message: 'The requested encounter does not exist',
+      });
+    }
+
+    if (encounter.patientId !== patientId) {
+      return res.status(400).json({
+        error: 'Patient does not match encounter',
+        message: 'The patient does not belong to this encounter',
+      });
+    }
+
+    if (['BILLING', 'COMPLETED'].includes(encounter.visitStatus)) {
+      return res.status(409).json({
+        error: 'Encounter is closed for lab orders',
+        message: `A visit in ${encounter.visitStatus} cannot receive new lab orders`,
+      });
+    }
+
+    // Resolve which catalogue tests were ordered. New clients send testIds;
+    // older clients send a single labTestId or a free-text testType.
+    let resolvedTestIds: string[] = Array.isArray(testIds) ? testIds.filter(Boolean) : [];
+    if (resolvedTestIds.length === 0 && labTestId) {
+      resolvedTestIds = [labTestId];
+    }
+    if (resolvedTestIds.length === 0 && testType) {
+      const matched = await prisma.labTest.findFirst({
+        where: {
+          isActive: true,
+          OR: [
+            { name: { equals: String(testType).trim(), mode: 'insensitive' } },
+            { code: { equals: String(testType).trim(), mode: 'insensitive' } },
+          ],
+        },
+      });
+      if (matched) {
+        resolvedTestIds = [matched.id];
+      }
+    }
+
+    resolvedTestIds = Array.from(new Set(resolvedTestIds)).filter(Boolean);
+
+    if (resolvedTestIds.length === 0) {
+      return res.status(400).json({
+        error: 'No valid lab test selected',
+        message: 'Choose at least one active test from the lab catalogue',
+      });
+    }
+
+    // Reject unknown/inactive test ids up front instead of failing on a
+    // foreign-key error while creating result rows.
+    const validTests = await prisma.labTest.findMany({
+      where: { id: { in: resolvedTestIds }, isActive: true },
+      select: { id: true },
+    });
+
+    if (validTests.length !== resolvedTestIds.length) {
+      return res.status(400).json({
+        error: 'Invalid lab test',
+        message: 'One or more selected tests are unknown or inactive',
+      });
+    }
+
     const labOrder = await LabService.createLabOrder({
       encounterId,
       patientId,
       doctorId: resolvedDoctorId,
       priority: priority || 'ROUTINE',
-      notes
+      notes,
+      testIds: resolvedTestIds,
+      // Fees are logged below so this route remains the single billing owner.
+      skipBilling: true,
     });
 
-    // Auto-add lab fees to encounter
-    if (testIds && Array.isArray(testIds)) {
-      for (const testId of testIds) {
+    // Auto-add lab fees to encounter, once per ordered test.
+    if (resolvedTestIds.length > 0) {
+      for (const testId of resolvedTestIds) {
         const labTest = await prisma.labTest.findUnique({
           where: { id: testId }
         });
-        if (labTest) {
+        if (!labTest) continue;
+
+        const description = `Lab Test: ${labTest.name}`;
+        const existingFee = await prisma.encounterFee.findFirst({
+          where: { encounterId, feeType: 'LAB_TEST', description },
+        });
+
+        if (!existingFee) {
           await prisma.encounterFee.create({
             data: {
               encounterId,
               feeType: 'LAB_TEST',
-              description: `Lab Test: ${labTest.name}`,
+              description,
               amount: labTest.price,
               loggedBy: req.user!.userId
             }
@@ -165,17 +251,27 @@ router.post('/orders', authenticate, async (req: Request, res: Response) => {
         }
       }
     } else {
-      // Default lab fee if no specific tests
-      await prisma.encounterFee.create({
-        data: {
-          encounterId,
-          feeType: 'LAB_TEST',
-          description: 'Laboratory Services',
-          amount: 500, // Default lab fee
-          loggedBy: req.user!.userId
-        }
+      // Default lab fee if no specific test could be resolved.
+      const description = 'Laboratory Services';
+      const existingFee = await prisma.encounterFee.findFirst({
+        where: { encounterId, feeType: 'LAB_TEST', description },
       });
+
+      if (!existingFee) {
+        await prisma.encounterFee.create({
+          data: {
+            encounterId,
+            feeType: 'LAB_TEST',
+            description,
+            amount: 500, // Default lab fee
+            loggedBy: req.user!.userId
+          }
+        });
+      }
     }
+
+    // Keep the reception dashboard total in sync with the fees just logged.
+    await FeeService.syncPatientExpectedTotal(encounterId);
 
     // Update encounter status to LAB_PENDING
     await prisma.encounter.update({
@@ -210,91 +306,75 @@ router.post('/results', authenticate, async (req: Request, res: Response) => {
       });
     }
 
-    const { labOrderId, labTestId, value, unit, referenceRange, flag, notes } = req.body;
+    const { labOrderId, labTestId, value, unit, referenceRange, flag } = req.body;
 
-    if (!labOrderId || !value) {
+    if (!labOrderId || !isLabResultEntered(value)) {
       return res.status(400).json({
         error: 'Missing required fields',
-        message: 'labOrderId and value are required',
+        message: 'labOrderId and a non-empty value are required',
       });
     }
 
-    let targetLabTestId = labTestId;
-    if (!targetLabTestId) {
-      // Find or create default test
-      let defaultTest = await prisma.labTest.findFirst();
-      if (!defaultTest) {
-        defaultTest = await prisma.labTest.create({
+    // Attach the result to the test that was actually ordered. When the client
+    // does not send a test id, fill the next pending test on the order.
+    const target = await resolveLabResultTarget(labOrderId, labTestId);
+
+    if (!target.order) {
+      return res.status(404).json({
+        error: 'Lab order not found',
+        message: 'The requested lab order does not exist',
+      });
+    }
+
+    if (!target.labTestId) {
+      return res.status(400).json({
+        error: target.invalidTest ? 'Test is not part of this order' : 'All tests already have results',
+        message: target.invalidTest
+          ? 'The selected test was not ordered on this lab order'
+          : 'Every test on this order already has a result. Update the existing result instead.',
+      });
+    }
+
+    const labResult = target.existingResultId
+      ? await prisma.labResult.update({
+          where: { id: target.existingResultId },
           data: {
-            code: 'GEN_LAB',
-            name: 'General Lab Test',
-            department: 'Laboratory',
-            price: 0
+            value: String(value),
+            unit: unit || null,
+            referenceRange: referenceRange || null,
+            flag: flag || 'N',
+            enteredBy: req.user!.userId,
+            enteredAt: new Date(),
+          },
+          include: {
+            labTest: true
+          }
+        })
+      : await prisma.labResult.create({
+          data: {
+            labOrderId,
+            labTestId: target.labTestId,
+            value: String(value),
+            unit: unit || null,
+            referenceRange: referenceRange || null,
+            flag: flag || 'N',
+            enteredBy: req.user!.userId
+          },
+          include: {
+            labTest: true
           }
         });
-      }
-      targetLabTestId = defaultTest.id;
-    }
 
-    const labResult = await prisma.labResult.create({
-      data: {
-        labOrderId,
-        labTestId: targetLabTestId,
-        value: String(value),
-        unit: unit || null,
-        referenceRange: referenceRange || null,
-        flag: flag || 'N',
-        enteredBy: req.user!.userId
-      },
-      include: {
-        labTest: true
-      }
-    });
+    // Order is COMPLETED only when every test has a result.
+    const labOrder = await syncLabOrderStatus(labOrderId);
 
-    // Mark lab order as COMPLETED
-    const labOrder = await prisma.labOrder.update({
-      where: { id: labOrderId },
-      data: {
-        status: 'COMPLETED',
-      },
-      include: {
-        encounter: true,
-      },
-    });
-
-    // Complete any active lab assignment
-    await prisma.labAssignment.updateMany({
-      where: {
-        labOrderId,
-        status: { in: ['PENDING', 'ACCEPTED'] },
-      },
-      data: {
-        status: 'COMPLETED',
-        completedAt: new Date(),
-      },
-    });
-
-    // Automatically transition encounter visitStatus to LAB_RESULTS_READY
-    if (labOrder && labOrder.encounterId) {
-      await prisma.encounter.update({
-        where: { id: labOrder.encounterId },
-        data: { visitStatus: 'LAB_RESULTS_READY' },
-      });
-
-      await prisma.activityLog.create({
-        data: {
-          userId: req.user!.userId,
-          action: 'STATUS_CHANGE',
-          entityType: 'ENCOUNTER',
-          entityId: labOrder.encounterId,
-          details: 'Lab results completed - patient routed to doctor review (LAB_RESULTS_READY)',
-        },
-      });
-    }
+    // Visit advances to LAB_RESULTS_READY only when every order is finished.
+    await recalculateLabCompletion(target.order.encounterId, req.user!.userId);
 
     res.status(201).json({
       message: 'Lab result entered successfully',
       labResult,
+      labOrder,
     });
   } catch (error) {
     console.error('Enter lab result error:', error);
@@ -322,87 +402,71 @@ router.post('/orders/:id/results', authenticate, async (req: Request, res: Respo
     const { id } = req.params;
     const labOrderId = Array.isArray(id) ? id[0] : id;
 
-    const { labTestId, value, result, unit, referenceRange, flag, isAbnormal, notes } = req.body;
-    const resultValue = value || result;
+    const { labTestId, value, result, unit, referenceRange, flag, isAbnormal } = req.body;
+    const resultValue = value ?? result;
 
-    if (!resultValue) {
+    if (!isLabResultEntered(resultValue)) {
       return res.status(400).json({
         error: 'Missing required fields',
-        message: 'value/result is required',
+        message: 'a non-empty value/result is required',
       });
     }
 
-    let targetLabTestId = labTestId;
-    if (!targetLabTestId) {
-      let defaultTest = await prisma.labTest.findFirst();
-      if (!defaultTest) {
-        defaultTest = await prisma.labTest.create({
+    const target = await resolveLabResultTarget(labOrderId, labTestId);
+
+    if (!target.order) {
+      return res.status(404).json({
+        error: 'Lab order not found',
+        message: 'The requested lab order does not exist',
+      });
+    }
+
+    if (!target.labTestId) {
+      return res.status(400).json({
+        error: target.invalidTest ? 'Test is not part of this order' : 'All tests already have results',
+        message: target.invalidTest
+          ? 'The selected test was not ordered on this lab order'
+          : 'Every test on this order already has a result. Update the existing result instead.',
+      });
+    }
+
+    const labResult = target.existingResultId
+      ? await prisma.labResult.update({
+          where: { id: target.existingResultId },
           data: {
-            code: 'GEN_LAB',
-            name: 'General Lab Test',
-            department: 'Laboratory',
-            price: 0
+            value: String(resultValue),
+            unit: unit || null,
+            referenceRange: referenceRange || null,
+            flag: flag || (isAbnormal ? 'H' : 'N'),
+            enteredBy: req.user!.userId,
+            enteredAt: new Date(),
+          },
+          include: {
+            labTest: true
+          }
+        })
+      : await prisma.labResult.create({
+          data: {
+            labOrderId,
+            labTestId: target.labTestId,
+            value: String(resultValue),
+            unit: unit || null,
+            referenceRange: referenceRange || null,
+            flag: flag || (isAbnormal ? 'H' : 'N'),
+            enteredBy: req.user!.userId
+          },
+          include: {
+            labTest: true
           }
         });
-      }
-      targetLabTestId = defaultTest.id;
-    }
 
-    const labResult = await prisma.labResult.create({
-      data: {
-        labOrderId,
-        labTestId: targetLabTestId,
-        value: String(resultValue),
-        unit: unit || null,
-        referenceRange: referenceRange || null,
-        flag: flag || (isAbnormal ? 'H' : 'N'),
-        enteredBy: req.user!.userId
-      },
-      include: {
-        labTest: true
-      }
-    });
-
-    // Mark lab order as COMPLETED
-    const labOrder = await prisma.labOrder.update({
-      where: { id: labOrderId },
-      data: { status: 'COMPLETED' },
-      include: { encounter: true }
-    });
-
-    // Complete any active lab assignment
-    await prisma.labAssignment.updateMany({
-      where: {
-        labOrderId,
-        status: { in: ['PENDING', 'ACCEPTED'] },
-      },
-      data: {
-        status: 'COMPLETED',
-        completedAt: new Date(),
-      },
-    });
-
-    if (labOrder && labOrder.encounterId) {
-      // Update encounter status to LAB_RESULTS_READY
-      await prisma.encounter.update({
-        where: { id: labOrder.encounterId },
-        data: { visitStatus: 'LAB_RESULTS_READY' }
-      });
-
-      await prisma.activityLog.create({
-        data: {
-          userId: req.user!.userId,
-          action: 'STATUS_CHANGE',
-          entityType: 'ENCOUNTER',
-          entityId: labOrder.encounterId,
-          details: 'Lab results completed - patient routed to doctor review (LAB_RESULTS_READY)',
-        },
-      });
-    }
+    const labOrder = await syncLabOrderStatus(labOrderId);
+    await recalculateLabCompletion(target.order.encounterId, req.user!.userId);
 
     res.status(201).json({
       message: 'Lab result entered successfully',
       labResult,
+      labOrder,
     });
   } catch (error) {
     console.error('Enter lab result error:', error);
@@ -446,11 +510,22 @@ router.get('/results/:labOrderId', authenticate, async (req: Request, res: Respo
  * PUT /api/lab/results/:id
  * Update lab result
  */
-router.put('/results/:id', authenticate, async (req: Request, res: Response) => {
+router.put(
+  '/results/:id',
+  authenticate,
+  authorize('LAB_TECH', 'ADMIN', 'DOCTOR'),
+  async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const resultId = Array.isArray(id) ? id[0] : id;
     const { value, unit, referenceRange, flag } = req.body;
+
+    if (value !== undefined && !isLabResultEntered(value)) {
+      return res.status(400).json({
+        error: 'Invalid result value',
+        message: 'A result cannot be cleared to an empty value',
+      });
+    }
 
     const labResult = await prisma.labResult.update({
       where: { id: resultId },
@@ -465,9 +540,16 @@ router.put('/results/:id', authenticate, async (req: Request, res: Response) => 
       }
     });
 
+    // Re-evaluate the order and the encounter after a correction.
+    const labOrder = await syncLabOrderStatus(labResult.labOrderId);
+    if (labOrder) {
+      await recalculateLabCompletion(labOrder.encounterId, req.user?.userId);
+    }
+
     res.json({
       message: 'Lab result updated successfully',
-      labResult
+      labResult,
+      labOrder,
     });
   } catch (error) {
     console.error('Update lab result error:', error);
@@ -476,55 +558,105 @@ router.put('/results/:id', authenticate, async (req: Request, res: Response) => 
       message: 'An error occurred while updating lab result',
     });
   }
-});
+  }
+);
 
 /**
  * POST /api/lab/orders/:id/complete
  * Mark lab order as completed
  */
-router.post('/orders/:id/complete', authenticate, async (req: Request, res: Response) => {
-  try {
-    const { id } = req.params;
-    const labOrderId = Array.isArray(id) ? id[0] : id;
+router.post(
+  '/orders/:id/complete',
+  authenticate,
+  authorize('LAB_TECH', 'ADMIN', 'DOCTOR'),
+  async (req: Request, res: Response) => {
+    try {
+      const { id } = req.params;
+      const labOrderId = Array.isArray(id) ? id[0] : id;
 
-    const labOrder = await prisma.labOrder.update({
-      where: { id: labOrderId },
-      data: {
-        status: 'COMPLETED',
-        completedAt: new Date()
-      },
-      include: { encounter: true }
-    });
+      const order = await prisma.labOrder.findUnique({
+        where: { id: labOrderId },
+        include: {
+          results: {
+            include: { labTest: true },
+          },
+        },
+      });
 
-    // Also update any pending lab assignments for this order to COMPLETED
-    await prisma.labAssignment.updateMany({
-      where: {
-        labOrderId,
-        status: 'ACCEPTED'
-      },
-      data: {
-        status: 'COMPLETED',
-        completedAt: new Date()
+      if (!order) {
+        return res.status(404).json({
+          error: 'Lab order not found',
+          message: 'The requested lab order does not exist',
+        });
       }
-    });
 
-    // Update encounter status to DOCTOR_REVIEW when lab is completed
-    if (labOrder.encounter) {
-      await prisma.encounter.update({
-        where: { id: labOrder.encounterId },
-        data: { visitStatus: 'DOCTOR_REVIEW' }
+      if (order.status === 'CANCELLED') {
+        return res.status(409).json({
+          error: 'Lab order is cancelled',
+          message: 'A cancelled lab order cannot be completed',
+        });
+      }
+
+      if (order.results.length === 0) {
+        return res.status(400).json({
+          error: 'No results recorded',
+          message: 'Record at least one result before completing this lab order',
+        });
+      }
+
+      const missing = order.results.filter((result) => !isLabResultEntered(result.value));
+      if (missing.length > 0) {
+        return res.status(400).json({
+          error: 'Lab order is not ready to complete',
+          message: `Results are still missing for: ${missing
+            .map((result) => result.labTest?.name || 'Unknown test')
+            .join(', ')}`,
+          pendingResults: missing.map((result) => ({
+            id: result.id,
+            labTestId: result.labTestId,
+            labTestName: result.labTest?.name,
+          })),
+        });
+      }
+
+      const labOrder = await syncLabOrderStatus(labOrderId);
+
+      // LAB_RESULTS_READY is the single handoff state to the doctor.
+      const routing = await recalculateLabCompletion(order.encounterId, req.user!.userId);
+
+      res.json({
+        message: 'Lab order completed successfully',
+        labOrder,
+        encounterStatus: routing.visitStatus,
+      });
+    } catch (error) {
+      console.error('Complete lab order error:', error);
+      res.status(500).json({
+        error: 'Failed to complete lab order',
+        message: 'An error occurred while completing lab order',
       });
     }
+  }
+);
+
+/**
+ * GET /api/lab/orders/pending
+ * Get pending lab orders
+ * Must be declared before /orders/:id or Express treats "pending" as an id.
+ */
+router.get('/orders/pending', authenticate, async (req: Request, res: Response) => {
+  try {
+    const labOrders = await LabService.getPendingLabOrders();
 
     res.json({
-      message: 'Lab order completed successfully',
-      labOrder
+      labOrders,
+      total: labOrders.length,
     });
   } catch (error) {
-    console.error('Complete lab order error:', error);
+    console.error('Get pending lab orders error:', error);
     res.status(500).json({
-      error: 'Failed to complete lab order',
-      message: 'An error occurred while completing lab order',
+      error: 'Failed to fetch pending lab orders',
+      message: 'An error occurred while fetching pending lab orders',
     });
   }
 });
@@ -581,27 +713,6 @@ router.get('/patient/:patientId', authenticate, async (req: Request, res: Respon
     res.status(500).json({
       error: 'Failed to fetch patient lab history',
       message: 'An error occurred while fetching patient lab history',
-    });
-  }
-});
-
-/**
- * GET /api/lab/orders/pending
- * Get pending lab orders
- */
-router.get('/orders/pending', authenticate, async (req: Request, res: Response) => {
-  try {
-    const labOrders = await LabService.getPendingLabOrders();
-
-    res.json({
-      labOrders,
-      total: labOrders.length,
-    });
-  } catch (error) {
-    console.error('Get pending lab orders error:', error);
-    res.status(500).json({
-      error: 'Failed to fetch pending lab orders',
-      message: 'An error occurred while fetching pending lab orders',
     });
   }
 });

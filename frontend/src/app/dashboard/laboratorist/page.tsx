@@ -17,6 +17,22 @@ import {
   Send
 } from 'lucide-react';
 
+interface LabTestResult {
+  id: string;
+  labTestId: string;
+  value: string;
+  unit?: string | null;
+  referenceRange?: string | null;
+  flag?: string | null;
+  labTest?: {
+    id: string;
+    name: string;
+    code?: string;
+    unit?: string | null;
+    referenceRange?: string | null;
+  } | null;
+}
+
 interface LabAssignment {
   id: string;
   labOrderId: string;
@@ -32,6 +48,7 @@ interface LabAssignment {
     orderedAt: string;
     priority: string;
     notes?: string;
+    results?: LabTestResult[];
     encounter: {
       id: string;
       visitStatus: string;
@@ -49,13 +66,14 @@ interface LabAssignment {
 
 export default function LaboratoristDashboardPage() {
   const { user } = useAuth();
-  const { showSuccess, showError } = useToast();
+  const { showSuccess, showError, showInfo } = useToast();
   const { activeTab: navTab, setActiveTab: setNavTab } = useNavigation();
   const { currentStep, setCurrentStep, completedSteps, completeStep, canAccessStep, getNextStep, getPreviousStep } = useWorkflow();
   const [assignments, setAssignments] = useState<LabAssignment[]>([]);
   const [loading, setLoading] = useState(true);
   const [isAvailable, setIsAvailable] = useState(true);
   const [selectedAssignmentForResults, setSelectedAssignmentForResults] = useState<LabAssignment | null>(null);
+  const [selectedTestId, setSelectedTestId] = useState<string>('');
   const [submittingResult, setSubmittingResult] = useState(false);
 
   const [resultForm, setResultForm] = useState({
@@ -65,6 +83,14 @@ export default function LaboratoristDashboardPage() {
     flag: 'N' as 'N' | 'H' | 'L',
     notes: ''
   });
+
+  // A result row with a real value means that test is done. Empty and legacy
+  // "PENDING" values are still outstanding.
+  const isResultEntered = (value?: string | null) => {
+    if (value === null || value === undefined) return false;
+    const normalized = String(value).trim();
+    return normalized !== '' && normalized.toUpperCase() !== 'PENDING';
+  };
 
   const fetchAssignments = async (silent = false) => {
     if (!silent) setLoading(true);
@@ -135,15 +161,35 @@ export default function LaboratoristDashboardPage() {
     }
   };
 
-  const handleOpenResultModal = (assignment: LabAssignment) => {
-    setSelectedAssignmentForResults(assignment);
+  const loadTestIntoForm = (test: LabTestResult) => {
+    setSelectedTestId(test.labTestId);
     setResultForm({
-      value: '',
-      unit: '',
-      referenceRange: '',
-      flag: 'N',
+      value: isResultEntered(test.value) ? test.value : '',
+      unit: test.unit || test.labTest?.unit || '',
+      referenceRange: test.referenceRange || test.labTest?.referenceRange || '',
+      flag: (test.flag === 'H' || test.flag === 'L' ? test.flag : 'N') as 'N' | 'H' | 'L',
       notes: ''
     });
+  };
+
+  const handleOpenResultModal = (assignment: LabAssignment) => {
+    setSelectedAssignmentForResults(assignment);
+
+    const results = assignment.labOrder.results || [];
+    const nextPending = results.find((test) => !isResultEntered(test.value));
+
+    if (nextPending) {
+      loadTestIntoForm(nextPending);
+    } else {
+      setSelectedTestId(results[0]?.labTestId || '');
+      setResultForm({
+        value: results[0] && isResultEntered(results[0].value) ? results[0].value : '',
+        unit: results[0]?.unit || results[0]?.labTest?.unit || '',
+        referenceRange: results[0]?.referenceRange || results[0]?.labTest?.referenceRange || '',
+        flag: 'N',
+        notes: ''
+      });
+    }
   };
 
   const handleResultSubmit = async (e: React.FormEvent) => {
@@ -152,8 +198,11 @@ export default function LaboratoristDashboardPage() {
 
     setSubmittingResult(true);
     try {
+      const assignment = selectedAssignmentForResults;
+
       const resultRes = await apiClient.post('/lab/results', {
-        labOrderId: selectedAssignmentForResults.labOrderId,
+        labOrderId: assignment.labOrderId,
+        labTestId: selectedTestId || undefined,
         value: resultForm.value,
         unit: resultForm.unit,
         referenceRange: resultForm.referenceRange,
@@ -167,28 +216,28 @@ export default function LaboratoristDashboardPage() {
         return;
       }
 
-      showSuccess('Lab result saved successfully');
-      setSelectedAssignmentForResults(null);
-      fetchAssignments();
+      // Only finish the order once every ordered test has a real value. The
+      // API rejects a premature completion with the list of missing tests.
+      const completeRes = await apiClient.post(`/lab/orders/${assignment.labOrderId}/complete`, {});
 
-      // Complete the lab order to send to doctor
-      try {
-        await apiClient.post(`/lab/orders/${selectedAssignmentForResults.labOrderId}/complete`, {});
-        showSuccess('Lab order completed and sent to doctor for review');
-        
-        // Mark assignment as completed
-        await apiClient.post(`/assignments/lab-tech/assignment/${selectedAssignmentForResults.id}/respond`, {
+      setSelectedAssignmentForResults(null);
+      await fetchAssignments();
+
+      if (completeRes.error) {
+        showInfo(`Result saved. ${completeRes.error}`);
+      } else {
+        showSuccess('All lab results complete — sent to the doctor for review');
+
+        // Keep the assignment record in sync (no-op for synthetic ids when the
+        // backend already marked it complete).
+        await apiClient.post(`/assignments/lab-tech/assignment/${assignment.id}/respond`, {
           action: 'complete'
         });
-      } catch (completeError) {
-        console.error('Failed to complete lab order:', completeError);
-        showError('Results saved but failed to complete order');
-      }
 
-      // Mark pending step as complete and move to in-progress
-      completeStep('pending');
-      const nextStep = getNextStep('pending');
-      if (nextStep) setCurrentStep(nextStep);
+        completeStep('pending');
+        const nextStep = getNextStep('pending');
+        if (nextStep) setCurrentStep(nextStep);
+      }
     } catch (error) {
       console.error('Error submitting lab result:', error);
       showError('An error occurred while saving lab results');
@@ -221,7 +270,8 @@ export default function LaboratoristDashboardPage() {
       case 'TRIAGE': return 'bg-blue-50 text-blue-700 border-blue-200';
       case 'DOCTOR_CONSULT': return 'bg-green-50 text-green-700 border-green-200';
       case 'LAB_PENDING': return 'bg-yellow-50 text-yellow-700 border-yellow-200';
-      case 'LAB_READY': return 'bg-purple-50 text-purple-700 border-purple-200';
+      case 'LAB_RESULTS_READY': return 'bg-purple-50 text-purple-700 border-purple-200';
+      case 'DOCTOR_REVIEW': return 'bg-purple-50 text-purple-700 border-purple-200';
       case 'BILLING': return 'bg-orange-50 text-orange-700 border-orange-200';
       default: return 'bg-gray-50 text-gray-700 border-gray-200';
     }
@@ -372,6 +422,54 @@ export default function LaboratoristDashboardPage() {
               >
                 <Clock className="h-5 w-5" />
               </button>
+            </div>
+
+            {/* Ordered tests: pick one to enter or correct its result. */}
+            <div className="mb-4">
+              {(() => {
+                const tests = selectedAssignmentForResults.labOrder.results || [];
+                const doneCount = tests.filter((test) => isResultEntered(test.value)).length;
+
+                return (
+                  <>
+                    <p className="text-xs font-semibold text-gray-700 mb-2">
+                      Ordered tests ({doneCount}/{tests.length} complete)
+                    </p>
+                    {tests.length === 0 ? (
+                      <p className="text-xs text-gray-500">
+                        No ordered tests recorded for this order. Enter a general result.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                        {tests.map((test) => {
+                          const done = isResultEntered(test.value);
+                          const active = test.labTestId === selectedTestId;
+
+                          return (
+                            <button
+                              key={test.id}
+                              type="button"
+                              onClick={() => loadTestIntoForm(test)}
+                              className={`w-full flex items-center justify-between px-3 py-2 rounded-lg border text-left text-xs transition-colors ${
+                                active
+                                  ? 'border-orange-400 bg-orange-50'
+                                  : 'border-gray-200 hover:bg-gray-50'
+                              }`}
+                            >
+                              <span className="font-medium text-gray-800">
+                                {test.labTest?.name || test.labTest?.code || 'Unnamed test'}
+                              </span>
+                              <span className={done ? 'text-emerald-600 font-semibold' : 'text-amber-600 font-semibold'}>
+                                {done ? `Done: ${test.value}` : 'Pending'}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
             </div>
 
             <form onSubmit={handleResultSubmit} className="space-y-4">

@@ -1,6 +1,11 @@
 import { Router, Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { authenticate, authorize } from '../middleware/auth';
+import {
+  applyInvoicePayment,
+  ensureInvoiceForEncounter,
+  recalculateInvoiceTotals,
+} from '../lib/invoiceService';
 
 const router = Router();
 
@@ -56,60 +61,33 @@ router.post('/fee-configurations', authenticate, authorize('ADMIN'), async (req:
  * POST /api/billing/invoices
  * Create invoice from encounter fees - Receptionist only
  */
-router.post('/invoices', authenticate, authorize('RECEPTIONIST'), async (req: Request, res: Response) => {
+router.post('/invoices', authenticate, authorize('RECEPTIONIST', 'ADMIN'), async (req: Request, res: Response) => {
   try {
-    const { encounterId, patientId } = req.body;
+    const { encounterId } = req.body;
     const userId = req.user?.userId;
 
-    // Get encounter with fees
-    const encounter = await prisma.encounter.findUnique({
-      where: { id: encounterId },
-      include: {
-        encounterFees: true,
-        patient: true,
-      },
-    });
+    if (!encounterId) {
+      return res.status(400).json({
+        error: 'Missing encounterId',
+        message: 'An encounter is required to create an invoice',
+      });
+    }
 
-    if (!encounter) {
+    // Idempotent: returns the encounter's existing invoice and mirrors any
+    // fees that are not on it yet. Repeated checkouts cannot duplicate it.
+    const ensured = await ensureInvoiceForEncounter(encounterId, userId);
+
+    if (!ensured) {
       return res.status(404).json({ error: 'Encounter not found' });
     }
 
-    // Generate invoice number
-    const invoiceNo = `INV-${Date.now()}-${Math.random().toString(36).substr(2, 9).toUpperCase()}`;
-
-    // Calculate total from fees
-    const subtotal = encounter.encounterFees.reduce((sum, fee) => sum + Number(fee.amount), 0);
-
-    // Create invoice
-    const invoice = await prisma.invoice.create({
-      data: {
-        invoiceNo,
-        patientId: patientId || encounter.patientId,
-        encounterId,
-        status: 'DRAFT',
-        subtotal,
-        total: subtotal,
-        balance: subtotal,
-        createdBy: userId,
-        items: {
-          create: encounter.encounterFees.map(fee => ({
-            itemType: 'SERVICE',
-            refId: fee.id,
-            description: fee.description,
-            quantity: 1,
-            unitPrice: fee.amount,
-            lineTotal: fee.amount,
-          })),
-        },
-      },
-      include: {
-        items: true,
-        patient: true,
-      },
+    const invoice = await prisma.invoice.findUnique({
+      where: { id: ensured.id },
+      include: { items: true, patient: true },
     });
 
     res.json({
-      message: 'Invoice created successfully',
+      message: 'Invoice ready',
       invoice,
     });
   } catch (error) {
@@ -164,7 +142,7 @@ router.get('/invoices/:invoiceId', authenticate, authorize('RECEPTIONIST', 'ADMI
  */
 router.post('/calculate-total', authenticate, authorize('RECEPTIONIST', 'ADMIN'), async (req: Request, res: Response) => {
   try {
-    const { invoiceId, discountAmount, discountReason } = req.body;
+    const { invoiceId, discountAmount } = req.body;
 
     const invoice = await prisma.invoice.findUnique({
       where: { id: invoiceId },
@@ -175,8 +153,8 @@ router.post('/calculate-total', authenticate, authorize('RECEPTIONIST', 'ADMIN')
       return res.status(404).json({ error: 'Invoice not found' });
     }
 
-    const subtotal = invoice.items.reduce((sum, item) => sum + Number(item.unitPrice) * item.quantity, 0);
-    const discount = discountAmount || 0;
+    const subtotal = invoice.items.reduce((sum, item) => sum + Number(item.lineTotal), 0);
+    const discount = Math.min(Math.max(Number(discountAmount) || 0, 0), subtotal);
     const total = subtotal - discount;
 
     res.json({
@@ -202,43 +180,86 @@ router.post('/process-payment', authenticate, authorize('RECEPTIONIST', 'ADMIN')
     const { invoiceId, amount, method, reference } = req.body;
     const userId = req.user?.userId;
 
-    const payment = await prisma.payment.create({
-      data: {
-        invoice: {
-          connect: { id: invoiceId },
-        },
-        amount,
-        method,
-        reference,
-        receivedBy: userId || '',
-      },
-    });
+    const paymentAmount = Number(amount);
+    const paymentMethods = ['CASH', 'CARD', 'TRANSFER', 'INSURANCE', 'MOBILE_MONEY', 'BANK_TRANSFER'];
 
-    const totalPaid = await prisma.payment.findMany({
-      where: { invoiceId },
-    }).then(payments => payments.reduce((sum, p) => sum + Number(p.amount), 0));
-
-    const invoice = await prisma.invoice.findUnique({
-      where: { id: invoiceId },
-      include: { items: true },
-    });
-
-    const totalAmount = invoice?.items.reduce((sum, item) => sum + Number(item.unitPrice) * item.quantity, 0) || 0;
-
-    let status = 'PARTIALLY_PAID';
-    if (totalPaid >= totalAmount) {
-      status = 'PAID';
-      await prisma.invoice.update({
-        where: { id: invoiceId },
-        data: { status: 'PAID' as any },
+    if (!invoiceId || !Number.isFinite(paymentAmount) || paymentAmount <= 0) {
+      return res.status(400).json({
+        error: 'Invalid payment',
+        message: 'invoiceId and a positive amount are required',
       });
     }
 
+    if (!paymentMethods.includes(method)) {
+      return res.status(400).json({
+        error: 'Invalid payment method',
+        message: `method must be one of: ${paymentMethods.join(', ')}`,
+      });
+    }
+
+    // Bring the invoice up to date before deciding whether it can take money.
+    await recalculateInvoiceTotals(invoiceId);
+
+    const invoice = await prisma.invoice.findUnique({
+      where: { id: invoiceId },
+    });
+
+    if (!invoice) {
+      return res.status(404).json({ error: 'Invoice not found' });
+    }
+
+    if (invoice.status === 'CANCELLED') {
+      return res.status(409).json({
+        error: 'Invoice is cancelled',
+        message: 'A cancelled invoice cannot accept payments',
+      });
+    }
+
+    if (invoice.encounterId) {
+      const encounter = await prisma.encounter.findUnique({
+        where: { id: invoice.encounterId },
+        select: { visitStatus: true },
+      });
+
+      if (encounter && !['BILLING', 'COMPLETED'].includes(encounter.visitStatus)) {
+        return res.status(409).json({
+          error: 'Visit is still in progress',
+          message: `Payment can only be taken once the visit reaches billing (currently ${encounter.visitStatus})`,
+        });
+      }
+    }
+
+    if (Number(invoice.balance) <= 0) {
+      return res.status(409).json({
+        error: 'Invoice already paid',
+        message: 'This invoice has no outstanding balance',
+      });
+    }
+
+    if (paymentAmount > Number(invoice.balance)) {
+      return res.status(400).json({
+        error: 'Payment exceeds balance',
+        message: `The outstanding balance is ${invoice.balance}`,
+      });
+    }
+
+    const result = await applyInvoicePayment({
+      invoiceId,
+      amount: paymentAmount,
+      method: method as 'CASH' | 'CARD' | 'TRANSFER' | 'INSURANCE' | 'MOBILE_MONEY' | 'BANK_TRANSFER',
+      reference,
+      receivedBy: userId || '',
+    });
+
+    const payments = await prisma.payment.findMany({ where: { invoiceId } });
+    const totalPaid = payments.reduce((sum, p) => sum + Number(p.amount), 0);
+
     res.json({
       message: 'Payment processed successfully',
-      payment,
+      payment: result?.payment,
       totalPaid,
-      status,
+      status: result?.invoice?.status,
+      invoice: result?.invoice,
     });
   } catch (error) {
     console.error('Process payment error:', error);
@@ -258,9 +279,25 @@ router.post('/issue-invoice', authenticate, authorize('RECEPTIONIST', 'ADMIN'), 
   try {
     const { invoiceId } = req.body;
 
+    const existing = await prisma.invoice.findUnique({ where: { id: invoiceId } });
+    if (!existing) {
+      return res.status(404).json({ error: 'Invoice not found' });
+    }
+
+    if (existing.status === 'CANCELLED') {
+      return res.status(409).json({
+        error: 'Invoice is cancelled',
+        message: 'A cancelled invoice cannot be issued',
+      });
+    }
+
     const invoice = await prisma.invoice.update({
       where: { id: invoiceId },
-      data: { status: 'ISSUED' as any },
+      data: {
+        // Keep a paid invoice paid when it is issued again.
+        ...(existing.status === 'PAID' ? {} : { status: 'ISSUED' as any }),
+        issuedAt: existing.issuedAt ?? new Date(),
+      },
     });
 
     res.json({
@@ -284,14 +321,37 @@ router.post('/issue-invoice', authenticate, authorize('RECEPTIONIST', 'ADMIN'), 
 router.post('/apply-discount', authenticate, authorize('RECEPTIONIST', 'ADMIN'), async (req: Request, res: Response) => {
   try {
     const { invoiceId, discountAmount, discountReason } = req.body;
+    const discount = Number(discountAmount);
 
-    const invoice = await prisma.invoice.update({
+    if (!Number.isFinite(discount) || discount < 0) {
+      return res.status(400).json({
+        error: 'Invalid discount',
+        message: 'discountAmount must be zero or greater',
+      });
+    }
+
+    const existing = await prisma.invoice.findUnique({ where: { id: invoiceId } });
+    if (!existing) {
+      return res.status(404).json({ error: 'Invoice not found' });
+    }
+
+    if (['PAID', 'CANCELLED'].includes(existing.status)) {
+      return res.status(409).json({
+        error: 'Invoice cannot be discounted',
+        message: `A ${existing.status.toLowerCase()} invoice cannot be changed`,
+      });
+    }
+
+    await prisma.invoice.update({
       where: { id: invoiceId },
       data: {
-        discountAmount,
+        discountAmount: discount,
         discountReason,
       },
     });
+
+    // Recalculate total and balance so the discount actually reaches checkout.
+    const invoice = await recalculateInvoiceTotals(invoiceId);
 
     res.json({
       message: 'Discount applied successfully',
@@ -313,11 +373,28 @@ router.post('/apply-discount', authenticate, authorize('RECEPTIONIST', 'ADMIN'),
  */
 router.post('/void-invoice', authenticate, authorize('RECEPTIONIST', 'ADMIN'), async (req: Request, res: Response) => {
   try {
-    const { invoiceId, reason } = req.body;
+    const { invoiceId } = req.body;
+
+    const existing = await prisma.invoice.findUnique({
+      where: { id: invoiceId },
+      include: { payments: true },
+    });
+
+    if (!existing) {
+      return res.status(404).json({ error: 'Invoice not found' });
+    }
+
+    if (existing.payments.length > 0) {
+      return res.status(409).json({
+        error: 'Invoice has payments',
+        message: 'Refund the payments before voiding this invoice',
+      });
+    }
 
     const invoice = await prisma.invoice.update({
       where: { id: invoiceId },
-      data: { status: 'VOID' as any },
+      // CANCELLED is the enum value; "VOID" is not a valid InvoiceStatus.
+      data: { status: 'CANCELLED' as any },
     });
 
     res.json({
@@ -422,23 +499,74 @@ router.patch('/invoices/:invoiceId/mark-paid', authenticate, authorize('RECEPTIO
     const { invoiceId } = req.params;
     const userId = req.user?.userId;
 
+    const id = Array.isArray(invoiceId) ? invoiceId[0] : invoiceId;
+
+    await recalculateInvoiceTotals(id);
+
     const invoice = await prisma.invoice.findUnique({
-      where: { id: Array.isArray(invoiceId) ? invoiceId[0] : invoiceId },
-      include: { items: true },
+      where: { id },
+      include: {
+        items: true,
+        payments: true,
+        encounter: { select: { visitStatus: true } },
+      },
     });
 
     if (!invoice) {
       return res.status(404).json({ error: 'Invoice not found' });
     }
 
-    // Update invoice status to PAID
-    const updatedInvoice = await prisma.invoice.update({
-      where: { id: Array.isArray(invoiceId) ? invoiceId[0] : invoiceId },
-      data: {
-        status: 'PAID',
-        balance: 0,
-        issuedAt: new Date(),
-      },
+    if (invoice.status === 'CANCELLED') {
+      return res.status(409).json({
+        error: 'Invoice is cancelled',
+        message: 'A cancelled invoice cannot be marked paid',
+      });
+    }
+
+    if (
+      invoice.encounter &&
+      !['BILLING', 'COMPLETED'].includes(invoice.encounter.visitStatus)
+    ) {
+      return res.status(409).json({
+        error: 'Visit is still in progress',
+        message: `Payment can only be taken once the visit reaches billing (currently ${invoice.encounter.visitStatus})`,
+      });
+    }
+
+    // Idempotent: a second click must not record a second cash payment.
+    if (invoice.status === 'PAID') {
+      return res.json({
+        message: 'Invoice is already paid',
+        invoice,
+      });
+    }
+
+    const outstanding = Number(invoice.balance);
+
+    if (outstanding > 0) {
+      // "Mark as paid" at the desk means the patient paid the full balance in
+      // cash. Record the payment so revenue reports and receipts agree.
+      await applyInvoicePayment({
+        invoiceId: id,
+        amount: outstanding,
+        method: 'CASH',
+        reference: 'Marked paid at reception',
+        receivedBy: userId || '',
+      });
+    } else {
+      await prisma.invoice.update({
+        where: { id },
+        data: {
+          status: 'PAID',
+          balance: 0,
+          issuedAt: invoice.issuedAt ?? new Date(),
+        },
+      });
+    }
+
+    const updatedInvoice = await prisma.invoice.findUnique({
+      where: { id },
+      include: { items: true, payments: true },
     });
 
     res.json({

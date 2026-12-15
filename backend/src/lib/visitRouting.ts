@@ -1,5 +1,6 @@
 import { prisma } from './prisma';
 import { VisitStatus } from '@prisma/client';
+import { recalculateLabCompletion, syncLabOrderStatus } from './labCompletion';
 
 /**
  * Visit Routing Service
@@ -100,78 +101,29 @@ export class VisitRoutingService {
    */
   static async completeLabOrder(labOrderId: string, labTechId: string): Promise<void> {
     try {
-      // Update all results for this lab order with the technician's ID
-      await prisma.labResult.updateMany({
-        where: { labOrderId: labOrderId },
-        data: {
-          enteredBy: labTechId,
-          enteredAt: new Date(),
-        },
-      });
-
-      // Update lab order status to COMPLETED
-      await prisma.labOrder.update({
-        where: { id: labOrderId },
-        data: {
-          status: 'COMPLETED',
-          completedAt: new Date(),
-        },
-      });
-
-      // Get the encounter to check if all lab orders are completed
-      const labOrder = await prisma.labOrder.findUnique({
-        where: { id: labOrderId },
-        include: {
-          encounter: {
-            include: {
-              labOrders: true,
-            },
-          },
-        },
-      });
+      // Recompute the order from its results. This never overwrites who
+      // entered a result or when they entered it.
+      const labOrder = await syncLabOrderStatus(labOrderId);
 
       if (!labOrder) {
         throw new Error('Lab order not found');
       }
 
-      // Log activity
       await prisma.activityLog.create({
         data: {
           userId: labTechId,
           action: 'COMPLETE_LAB_ORDER',
           entityType: 'LAB_ORDER',
           entityId: labOrderId,
-          details: `Lab order completed by technician`,
+          details:
+            labOrder.status === 'COMPLETED'
+              ? 'Lab order completed by technician'
+              : 'Lab result saved; order still awaiting other test results',
         },
       });
 
-      // Check if all lab orders for this encounter are completed
-      const allLabOrdersCompleted = labOrder.encounter.labOrders.every(
-        (order) => order.status === 'COMPLETED'
-      );
-
-      // If all lab orders are completed, change visit status to LAB_RESULTS_READY
-      if (allLabOrdersCompleted) {
-        await prisma.encounter.update({
-          where: { id: labOrder.encounterId },
-          data: {
-            visitStatus: VisitStatus.LAB_RESULTS_READY,
-          },
-        });
-
-        // Log activity
-        await prisma.activityLog.create({
-          data: {
-            userId: labTechId,
-            action: 'STATUS_CHANGE',
-            entityType: 'ENCOUNTER',
-            entityId: labOrder.encounterId,
-            details: `Visit status changed to LAB_RESULTS_READY - all lab orders completed`,
-          },
-        });
-
-        console.log(`Visit status changed to LAB_RESULTS_READY for encounter ${labOrder.encounterId}`);
-      }
+      // LAB_RESULTS_READY is set only when every order for the visit is done.
+      await recalculateLabCompletion(labOrder.encounterId, labTechId);
     } catch (error) {
       console.error('Error completing lab order:', error);
       throw error;

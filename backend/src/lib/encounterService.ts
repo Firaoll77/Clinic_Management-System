@@ -17,6 +17,22 @@ export class EncounterService {
     chiefComplaint: string;
   }) {
     try {
+      // One open visit per patient, regardless of which caller creates it.
+      const activeEncounter = await prisma.encounter.findFirst({
+        where: {
+          patientId: encounterData.patientId,
+          visitStatus: { not: 'COMPLETED' },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      if (activeEncounter) {
+        const conflict: any = new Error('Patient already has an active encounter');
+        conflict.statusCode = 409;
+        conflict.encounter = activeEncounter;
+        throw conflict;
+      }
+
       const data: any = {
         patientId: encounterData.patientId,
         visitStatus: encounterData.visitStatus as any,
